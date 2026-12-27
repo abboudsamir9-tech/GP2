@@ -6,7 +6,6 @@ import json
 import os
 import random
 import shutil
-import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -19,16 +18,32 @@ from torch.utils.data import DataLoader
 
 from asl_stereo.dataset.comparison_protocol import freeze_existing_partitions, load_partition
 from asl_stereo.models import SignSequenceClassifier
-from asl_stereo.models.checkpoint import load_class_map, load_model_weights, save_training_checkpoint
+from asl_stereo.models.checkpoint import (
+    load_class_map,
+    load_model_weights,
+    save_training_checkpoint,
+)
 from asl_stereo.models.feature_alignment import (
-    ALIGNMENT_VERSION, align_feature_window, dominant_left_mask, hand_coordinate_variances,
-    repeated_tail_padding_lengths, fifo_neutral_context,
+    ALIGNMENT_VERSION,
+    align_feature_window,
+    dominant_left_mask,
+    fifo_neutral_context,
+    hand_coordinate_variances,
+    repeated_tail_padding_lengths,
 )
 from scripts.compare_architectures import sha256
 from scripts.train_classifier import (
-    SequenceDataset, build_evaluation_report, build_warmup_cosine_scheduler, compute_class_weights,
-    discover_metadata_csv, evaluate, macro_f1_from_report, optimize_saved_checkpoint,
-    predict_test_windows, print_evaluation_report, run_epoch,
+    SequenceDataset,
+    build_evaluation_report,
+    build_warmup_cosine_scheduler,
+    compute_class_weights,
+    discover_metadata_csv,
+    evaluate,
+    macro_f1_from_report,
+    optimize_saved_checkpoint,
+    predict_test_windows,
+    print_evaluation_report,
+    run_epoch,
 )
 
 

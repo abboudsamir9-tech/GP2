@@ -7,8 +7,13 @@ import pytest
 import torch
 
 from asl_stereo.models import (
-    FocalLoss, SignSequenceClassifier, hand_aperture_features, hand_closure_features,
-    hand_elevation_features, position_velocity_features, temporal_hand_features,
+    FocalLoss,
+    SignSequenceClassifier,
+    hand_aperture_features,
+    hand_closure_features,
+    hand_elevation_features,
+    position_velocity_features,
+    temporal_hand_features,
 )
 from scripts import train_classifier
 

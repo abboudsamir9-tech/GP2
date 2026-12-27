@@ -7,18 +7,18 @@ from dataclasses import dataclass
 import numpy as np
 import numpy.typing as npt
 
-from asl_stereo.contracts import FEATURE_COUNT, FeatureVector, JOINT_COUNT
+from asl_stereo.contracts import FEATURE_COUNT, JOINT_COUNT, FeatureVector
 
 from .feature_encoder import encode_feature_vector
 from .interpolation import interpolate_short_nan_gaps
-from .normalization import normalize_landmarks, normalize_landmark_sequence
+from .normalization import normalize_landmark_sequence, normalize_landmarks
 from .smoothing import smooth_trajectories
 
 
 @dataclass(frozen=True, slots=True)
 class PreprocessingConfig:
     max_interpolation_gap: int = 4
-    savgol_window_length: int = 7
+    savgol_window_length: int = 3
     savgol_polyorder: int = 2
     normalization_epsilon: float = 1e-6
 

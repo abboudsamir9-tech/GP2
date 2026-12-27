@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import time
 import json
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,9 +13,10 @@ import numpy.typing as npt
 import torch
 from torch import nn
 
-from .checkpoint import load_class_map, load_model_weights
 from asl_stereo.contracts import Prediction
 from asl_stereo.translation.confidence_filter import ConfidenceFilter
+
+from .checkpoint import load_class_map, load_model_weights
 
 
 @dataclass(frozen=True, slots=True)

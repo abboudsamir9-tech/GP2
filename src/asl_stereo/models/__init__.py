@@ -9,13 +9,18 @@ from .checkpoint import (
     save_training_checkpoint,
 )
 from .classifier import (
-    CompactPreLNTransformerClassifier, SignSequenceClassifier, INTERNAL_FEATURE_COUNT,
-    hand_aperture_features, hand_closure_features, hand_elevation_features,
-    position_velocity_features, temporal_hand_features,
+    INTERNAL_FEATURE_COUNT,
+    CompactPreLNTransformerClassifier,
+    SignSequenceClassifier,
+    hand_aperture_features,
+    hand_closure_features,
+    hand_elevation_features,
+    position_velocity_features,
+    temporal_hand_features,
 )
+from .feature_alignment import align_feature_window
 from .inference import InferenceEngine, InferenceResult
 from .losses import FocalLoss
-from .feature_alignment import align_feature_window
 
 __all__ = [
     "align_feature_window",

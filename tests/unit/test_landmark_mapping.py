@@ -214,7 +214,7 @@ def test_tracked_hand_loss_is_nan_until_tracking_reset() -> None:
 
 
 def test_explicit_solutions_import_uses_internal_fallback(monkeypatch) -> None:
-    import mediapipe  # Fully initialize its real package before mocking imports.
+    import mediapipe  # noqa: F401  Fully initialize its real package before mocking imports.
 
     python_package = ModuleType("mediapipe.python")
     python_package.__path__ = []

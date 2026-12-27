@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import h5py
@@ -38,7 +37,7 @@ def test_comparison_models_keep_contract_and_backpropagate(name):
 
 def test_preprocessing_audit_checks_neutral_hand_and_smoothing_alignment():
     audit = alignment_checks()
-    assert audit["default_config"]["savgol_window_length"] == 7
+    assert audit["default_config"]["savgol_window_length"] == 3
     assert audit["default_config"]["savgol_polyorder"] == 2
     assert audit["offline_live_45_frame_max_abs_difference"] == 0
     assert audit["temporal_buffer_live_max_abs_difference"] == 0

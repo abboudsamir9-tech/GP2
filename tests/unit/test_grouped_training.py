@@ -9,11 +9,15 @@ import numpy as np
 import pytest
 
 from asl_stereo.dataset import (
-    load_grouped_windows, read_signer_metadata, split_grouped_windows,
+    load_grouped_windows,
+    read_signer_metadata,
+    split_grouped_windows,
 )
 from scripts.preprocess_dataset import write_dataset
 from scripts.train_classifier import (
-    build_evaluation_report, macro_f1_from_report, previous_test_signers,
+    build_evaluation_report,
+    macro_f1_from_report,
+    previous_test_signers,
 )
 
 

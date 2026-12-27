@@ -75,6 +75,7 @@ class TemporalBuffer:
         batch = np.ascontiguousarray(matrix[np.newaxis, :, :])
         if self.align_features:
             import torch
+
             from asl_stereo.models.feature_alignment import align_feature_window
             batch = align_feature_window(torch.from_numpy(batch)).numpy()
         window = TemporalWindow(

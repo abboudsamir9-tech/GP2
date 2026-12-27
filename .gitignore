@@ -1,10 +1,19 @@
+# Python
 __pycache__/
 *.py[cod]
 .pytest_cache/
-.venv/
 dist/
 build/
 *.egg-info/
+*.pyc
+
+# Environments
+.venv/
+venv311/
+venv/
+venv*/
+
+# Data, models and other generated files
 artifacts/checkpoints/*
 artifacts/vocabularies/*
 artifacts/evaluation/*
@@ -13,28 +22,14 @@ calibration/*.npz
 *.npy
 *.h5
 *.mp4
-
-venv311/
-venv/
-__pycache__/
-*.pyc
-# Environments
-venv*/
-__pycache__/
-*.py[cod]
-
-# Data and Artifacts
 data/raw/
 artifacts/*.h5
-*.mp4
 *.tmp
-# Environments
-venv*/
-__pycache__/
-*.py[cod]
 
-# Data and Artifacts
-data/raw/
-artifacts/*.h5
-*.mp4
-*.tmp
+# Local backups and training artifacts
+backup*/
+artifacts/
+data/data_backup_*.csv
+live_vs_dataset_*.txt
+video_names_*.txt
+live_debug.txt

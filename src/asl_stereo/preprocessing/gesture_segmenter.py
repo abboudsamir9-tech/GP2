@@ -1,0 +1,126 @@
+"""Split the live landmark stream into one clip per sign.
+
+The model was trained on clips that hold one complete sign.  The live app
+must therefore hand it one complete sign too, not a rolling slice of whatever
+the camera saw in the last 45 frames.
+
+The rule is simple: a sign starts when a hand appears and ends when the hands
+have been gone for a short moment.  One raise of the hands gives one clip.
+"""
+
+from __future__ import annotations
+
+from enum import Enum
+
+import numpy as np
+import numpy.typing as npt
+
+from asl_stereo.contracts import JOINT_COUNT
+
+from .windows import active_frame_mask
+
+# Fewer active frames than this is a flicker or a hand passing by, not a sign.
+# Same value as ``recover_tracked_segment_windows(minimum_frames=8)``.
+MIN_GESTURE_FRAMES = 8
+# Hands gone for this many frames in a row means the sign is finished.  It is
+# longer than the 4-frame gap that preprocessing can fill, so a brief tracking
+# dropout in the middle of a sign does not cut the sign in two.
+END_PATIENCE_FRAMES = 8
+# Safety limit for hands that never leave the picture (4.5 s at 20 FPS).
+MAX_GESTURE_FRAMES = 90
+
+
+class GestureState(Enum):
+    """What the segmenter is currently doing."""
+
+    WAITING = "Waiting for hands"
+    RECORDING = "Recording sign"
+    LOWER_HANDS = "Lower your hands"
+
+
+class GestureSegmenter:
+    """Collect landmark frames and return one clip each time a sign ends."""
+
+    def __init__(
+        self,
+        *,
+        min_frames: int = MIN_GESTURE_FRAMES,
+        end_patience: int = END_PATIENCE_FRAMES,
+        max_frames: int = MAX_GESTURE_FRAMES,
+    ) -> None:
+        if min_frames < 1 or end_patience < 1:
+            raise ValueError("min_frames and end_patience must be positive")
+        if max_frames < min_frames:
+            raise ValueError("max_frames must be at least min_frames")
+        self.min_frames = min_frames
+        self.end_patience = end_patience
+        self.max_frames = max_frames
+        self._state = GestureState.WAITING
+        self._frames: list[npt.NDArray[np.float32]] = []
+        self._active_count = 0
+        self._missing_run = 0
+
+    @property
+    def state(self) -> GestureState:
+        return self._state
+
+    def append(self, landmarks: npt.ArrayLike) -> npt.NDArray[np.float32] | None:
+        """Add one frame; return the finished clip ``(T, 46, 3)`` or ``None``."""
+        frame = np.array(landmarks, dtype=np.float32, copy=True)
+        if frame.shape != (JOINT_COUNT, 3):
+            raise ValueError(f"landmarks must have shape ({JOINT_COUNT}, 3)")
+        # Infinity is never a real coordinate; treat it as "not tracked".
+        frame[np.isinf(frame)] = np.nan
+        active = bool(active_frame_mask(frame[np.newaxis])[0])
+
+        if self._state is GestureState.LOWER_HANDS:
+            self._missing_run = 0 if active else self._missing_run + 1
+            if self._missing_run >= self.end_patience:
+                self.reset()
+            return None
+
+        if self._state is GestureState.WAITING:
+            if not active:
+                return None
+            self._state = GestureState.RECORDING
+
+        self._frames.append(frame)
+        if active:
+            self._active_count += 1
+            self._missing_run = 0
+        else:
+            self._missing_run += 1
+
+        if self._missing_run >= self.end_patience:
+            clip = self._finish()
+            self.reset()
+            return clip
+        if len(self._frames) - self._missing_run >= self.max_frames:
+            clip = self._finish()
+            self.reset()
+            # The hands are still up: do not start a second clip from them.
+            self._state = GestureState.LOWER_HANDS
+            return clip
+        return None
+
+    def _finish(self) -> npt.NDArray[np.float32] | None:
+        if self._active_count < self.min_frames:
+            return None
+        last_active = len(self._frames) - self._missing_run
+        return np.ascontiguousarray(np.stack(self._frames[:last_active]))
+
+    def reset(self) -> None:
+        """Forget any partial sign, for example after a camera hiccup."""
+        self._state = GestureState.WAITING
+        self._frames = []
+        self._active_count = 0
+        self._missing_run = 0
+
+
+__all__ = [
+    "END_PATIENCE_FRAMES",
+    "MAX_GESTURE_FRAMES",
+    "MIN_GESTURE_FRAMES",
+    "GestureSegmenter",
+    "GestureState",
+]

@@ -5,10 +5,10 @@ from __future__ import annotations
 import numpy as np
 from PyQt5.QtCore import QRectF, Qt, pyqtSlot
 from PyQt5.QtGui import QColor, QImage, QPainter
-from PyQt5.QtWidgets import QWidget
+from PyQt5.QtWidgets import QLabel, QWidget
 
 
-class VideoWidget(QWidget):
+class VideoWidget(QLabel):
     """Keep the NumPy frame alive while QImage wraps its memory for painting."""
 
     def __init__(self, title: str, parent: QWidget | None = None) -> None:

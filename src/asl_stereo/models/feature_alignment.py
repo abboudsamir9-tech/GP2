@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import torch
 
-
 ALIGNMENT_VERSION = "dominant_right_neutral_prefix_v1"
 
 

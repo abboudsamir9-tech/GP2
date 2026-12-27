@@ -23,8 +23,8 @@ if str(SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(SOURCE_ROOT))
 
 from asl_stereo.models import (  # noqa: E402
-    SignSequenceClassifier,
     INTERNAL_FEATURE_COUNT,
+    SignSequenceClassifier,
     load_checkpoint,
     load_class_map,
     load_model_weights,
@@ -236,9 +236,12 @@ def format_comparison_table(
         for index in range(len(headers))
     ]
     separator = "+-" + "-+-".join("-" * width for width in widths) + "-+"
-    format_row = lambda row: "| " + " | ".join(
-        str(value).ljust(widths[index]) for index, value in enumerate(row)
-    ) + " |"
+
+    def format_row(row):
+        return "| " + " | ".join(
+            str(value).ljust(widths[index]) for index, value in enumerate(row)
+        ) + " |"
+
     return "\n".join((separator, format_row(headers), separator, *(format_row(row) for row in rows), separator))
 
 

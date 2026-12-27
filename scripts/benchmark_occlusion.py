@@ -31,7 +31,6 @@ from asl_stereo.models import (  # noqa: E402
 )
 from asl_stereo.preprocessing import PreprocessingPipeline  # noqa: E402
 from asl_stereo.stereo import (  # noqa: E402
-    JointStatus,
     StereoCalibration,
     StereoMatcher,
 )
@@ -303,7 +302,10 @@ def format_summary_table(
     formatted = [(name, f"{left:.3f}", f"{right:.3f}") for name, left, right in rows]
     widths = [max(len(header[i]), *(len(row[i]) for row in formatted)) for i in range(3)]
     divider = "+-" + "-+-".join("-" * width for width in widths) + "-+"
-    line = lambda row: "| " + " | ".join(str(value).ljust(widths[i]) for i, value in enumerate(row)) + " |"
+
+    def line(row):
+        return "| " + " | ".join(str(value).ljust(widths[i]) for i, value in enumerate(row)) + " |"
+
     return "\n".join(
         [
             f"Joint recovery rate: {recovery_rate * 100:.3f}%",

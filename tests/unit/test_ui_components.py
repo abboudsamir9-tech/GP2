@@ -2,8 +2,9 @@ import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-import pytest
 import numpy as np
+import pytest
+from PyQt5.QtGui import QTextCursor
 from PyQt5.QtWidgets import QApplication
 
 from ui import PipelineWorker, RuntimeSettings, SettingsDialog, TranslationTicker, VideoWidget
@@ -26,6 +27,50 @@ def test_translation_ticker_suppresses_immediate_duplicate(qt_application) -> No
     assert ticker.text == "HELLO"
 
 
+@pytest.mark.parametrize("mode", [QTextCursor.MoveAnchor, QTextCursor.KeepAnchor])
+def test_ticker_appends_after_cursor_move_or_selection(qt_application, mode):
+    ticker = TranslationTicker()
+    assert ticker.add_gloss("HELLO")
+    ticker.text_display.moveCursor(QTextCursor.Start, mode)
+    assert ticker.text_display.textCursor().hasSelection() == (mode == QTextCursor.KeepAnchor)
+
+    assert ticker.add_gloss("YES")
+    assert ticker.text == "HELLO YES"
+    assert ticker.text_display.textCursor().atEnd()
+
+
+def test_continuous_gloss_needs_a_boundary_even_after_long_gaps(qt_application):
+    now = 0.0
+    ticker = TranslationTicker(clock=lambda: now)
+    ticker.observe_gesture(idle=False, recording=True)
+    assert ticker.add_gloss("HELLO")
+    for now in (0.5, 1.0, 1.5, 2.0, 3.0, 12.0):
+        ticker.observe_gesture(idle=False, recording=True)
+        assert not ticker.add_gloss("HELLO")
+    assert ticker.text == "HELLO"
+    assert ticker.add_gloss("WORLD")
+    assert ticker.text == "HELLO WORLD"
+    assert ticker.text_display.textCursor().atEnd()
+
+
+def test_identical_sign_after_new_recording_or_observed_silence(qt_application):
+    now = 0.0
+    ticker = TranslationTicker(clock=lambda: now)
+    assert ticker.add_gloss("HELLO")
+    ticker.observe_gesture(idle=True, recording=False)
+    ticker.observe_gesture(idle=False, recording=True)
+    assert ticker.add_gloss("HELLO")
+    ticker.observe_gesture(idle=True, recording=False)
+    now = 2.0
+    # One old idle sample plus elapsed time does not establish silence.
+    assert not ticker.add_gloss("HELLO")
+    ticker.observe_gesture(idle=True, recording=False)
+    now = 3.5
+    ticker.observe_gesture(idle=True, recording=False)
+    assert ticker.add_gloss("HELLO")
+    assert ticker.text == "HELLO HELLO HELLO"
+
+
 def test_translation_ticker_clear_resets_text(qt_application) -> None:
     ticker = TranslationTicker()
     ticker.add_gloss("HELLO")
@@ -35,6 +80,8 @@ def test_translation_ticker_clear_resets_text(qt_application) -> None:
 
     assert ticker.text == ""
     assert ticker.glosses == ()
+    assert ticker.add_gloss("WORLD")
+    assert ticker.text == "WORLD"
 
 
 def test_settings_threshold_slider_updates_configuration(qt_application) -> None:

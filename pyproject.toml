@@ -26,7 +26,7 @@ runtime = [
     "PyQt5==5.15.10",
     "torch==2.3.0",
 ]
-test = ["pytest>=8,<9"]
+test = ["pytest>=8,<9", "pyyaml>=6.0"]
 
 [tool.setuptools]
 package-dir = {"" = "src"}
@@ -38,3 +38,17 @@ where = ["src"]
 pythonpath = ["src", "."]
 testpaths = ["tests"]
 addopts = "-ra"
+
+[tool.ruff]
+src = ["src", "."]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+# Errors, unused code and import order: the checks every file must pass.
+select = ["E4", "E7", "E9", "F", "I", "W"]
+
+[tool.ruff.lint.per-file-ignores]
+# These entry points add src/ to sys.path before importing the project.
+"scripts/*.py" = ["E402"]
+"main.py" = ["E402"]

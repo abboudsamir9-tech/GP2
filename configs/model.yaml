@@ -1,3 +1,9 @@
+# Reference copy of defaults that live in the code.
+# This file is NOT read when the program starts. The code next to each group
+# holds the real value; tests/unit/test_config_reference.py fails if the two
+# ever disagree, so this file can be trusted as documentation.
+
+# src/asl_stereo/models/classifier.py: SignSequenceClassifier
 input_features: 138
 projection_features: 128
 hidden_size: 256
@@ -5,8 +11,12 @@ num_lstm_layers: 2
 bidirectional: true
 model_type: bilstm_attention
 recurrent_dropout: 0.35
-weight_decay: 0.001
 feature_alignment: dominant_right_neutral_prefix_v1
-confidence_threshold: 0.3
-margin_threshold: 0.15
 
+# scripts/train_expanded_24.py
+weight_decay: 0.001
+
+# Live acceptance: src/ui/dashboard.py and src/asl_stereo/models/inference.py
+confidence_threshold: 0.40
+confidence_floor: 0.35
+margin_threshold: 0.15

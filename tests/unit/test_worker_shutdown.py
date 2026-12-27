@@ -1,7 +1,7 @@
 """Bounded cleanup and responsive Qt shutdown without real camera devices."""
 
-import os
 import importlib.util
+import os
 import threading
 import time
 from pathlib import Path
@@ -207,33 +207,138 @@ def test_shutdown_timeout_does_not_claim_worker_finished_or_show_modal_error(app
         app.processEvents()
 
 
-def test_pipeline_parent_remains_alive_until_vision_cleanup_finishes(app, monkeypatch):
-    allow_finish, entered = threading.Event(), threading.Event()
-    children = []
-    errors = []
+def test_blocked_vision_quarantines_worker_until_release(app, monkeypatch):
+    release, ready = threading.Event(), threading.Event()
 
     class CleanupWorker(PipelineWorker):
         def run(self):
-            vision = threading.Thread(target=lambda: allow_finish.wait(2.0))
-            children.append(vision)
+            vision = threading.Thread(target=lambda: release.wait(3.0))
             vision.start()
-            entered.set()
+            ready.set()
+            self._stop_event.wait(2.0)
             self._shutdown_resources(vision)
 
-    monkeypatch.setattr("ui.dashboard.SHUTDOWN_TIMEOUT_S", 0.03)
-    worker = CleanupWorker(RuntimeSettings())
-    worker.error_occurred.connect(errors.append)
+    monkeypatch.setattr("ui.dashboard.SHUTDOWN_TIMEOUT_S", 0.1)
+    factory = Mock(side_effect=CleanupWorker)
+    window = MainWindow(worker_factory=factory)
+    window.show()
+    window.start_pipeline()
+    worker = window.worker
+    try:
+        assert ready.wait(1.0)
+        started = time.monotonic()
+        window.stop_pipeline()
+        deadline = worker.shutdown_deadline
+        window.stop_pipeline()
+        assert deadline == worker.shutdown_deadline
+        assert deadline == pytest.approx(started + 0.1, rel=0, abs=0.03)
+        pulses = []
+        QTimer.singleShot(10, lambda: pulses.append(1))
+        _process_until(app, lambda: worker.wait(0), timeout=0.6)
+        app.processEvents()
+        assert pulses and not release.is_set()
+        assert time.monotonic() >= deadline - 0.01
+        assert time.monotonic() - started < 0.6
+        window._handle_prediction("LATE", 0.9, 20.0)
+        assert "Shutdown failed" in window.prediction_detail.text()
+        assert not window._shutdown_timer.isActive()
+        assert not window.start_button.isEnabled()
+        window.start_pipeline()
+        assert factory.call_count == 1
+        assert not window.close()
+        assert not window.close()
+        assert window.isVisible()
+        release.set()
+        _process_until(app, lambda: worker.cleanup_complete)
+        assert window.close()
+    finally:
+        release.set()
+        worker.stop()
+        assert worker.wait(1000)
+        window.close()
+
+
+def test_blocked_camera_shares_deadline_and_prevents_restart(app, monkeypatch):
+    capture = BlockingCapture(delay_release=True)
+    reopened = BlockingCapture()
+    handles = iter((capture, reopened))
+    ready = threading.Event()
+    camera = CameraWorker(0, camera_id="front", warmup_frames=0,
+                          capture_factory=lambda _: next(handles))
+
+    class CameraPipeline(PipelineWorker):
+        def run(self):
+            self._owned_cameras.append(camera)
+            camera.start(timeout=1.0)
+            ready.set()
+            self._stop_event.wait(2.0)
+            self._shutdown_resources(None)
+
+    monkeypatch.setattr("ui.dashboard.SHUTDOWN_TIMEOUT_S", 0.15)
+    factory = Mock(side_effect=CameraPipeline)
+    window = MainWindow(worker_factory=factory)
+    window.show()
+    window.start_pipeline()
+    worker = window.worker
+    try:
+        assert ready.wait(1.0) and capture.read_entered.wait(1.0)
+        window._restart_after_stop = True
+        window.stop_pipeline()
+        _process_until(app, lambda: worker.wait(0), timeout=0.7)
+        app.processEvents()
+        assert capture.release_entered.is_set()
+        assert not worker.cleanup_complete
+        assert not window._restart_after_stop
+        window.stop_pipeline()
+        window.start_pipeline()
+        assert factory.call_count == 1
+        assert capture.releases == 1
+        capture.release_unblocked.set()
+        _process_until(app, lambda: worker.cleanup_complete)
+        window.stop_button.click()
+        assert window.start_button.isEnabled()
+        ready.clear()
+        window.start_pipeline()
+        assert factory.call_count == 2
+        _process_until(app, lambda: ready.is_set() and reopened.read_entered.is_set())
+    finally:
+        capture.release_unblocked.set()
+        capture.read_unblocked.set()
+        reopened.read_unblocked.set()
+        window.stop_pipeline()
+        assert window.worker.wait(1500)
+        window.close()
+        app.processEvents()
+
+
+def test_cancel_blocked_camera_open_uses_shutdown_budget(app, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    capture = BlockingCapture()
+
+    def open_device(_):
+        entered.set()
+        release.wait(2.0)
+        return capture
+
+    def camera_factory(index, **options):
+        return CameraWorker(index, capture_factory=open_device, **options)
+
+    monkeypatch.setattr("ui.dashboard.SHUTDOWN_TIMEOUT_S", 0.1)
+    worker = PipelineWorker(RuntimeSettings(), inference_engine=Mock(),
+                            camera_factory=camera_factory)
     try:
         worker.start()
         assert entered.wait(1.0)
-        _process_until(app, lambda: bool(errors))
-        assert worker.isRunning() and children[0].is_alive()
-        allow_finish.set()
-        _process_until(app, lambda: worker.wait(0))
-        assert not children[0].is_alive()
+        worker.stop()
+        _process_until(app, lambda: worker.wait(0), timeout=0.6)
+        assert not worker.cleanup_complete
+        release.set()
+        _process_until(app, lambda: worker.cleanup_complete)
+        assert capture.releases == 1
     finally:
-        allow_finish.set()
-        assert worker.wait(1_000)
+        release.set()
+        worker.stop()
+        assert worker.wait(1500)
 
 
 def test_launcher_ctrl_c_requests_window_close_and_restores_signal_handler(monkeypatch):
@@ -266,14 +371,14 @@ def test_launcher_ctrl_c_requests_window_close_and_restores_signal_handler(monke
     assert handlers[-1] is previous
 
 
-def test_launcher_explicit_app_quit_drains_worker_before_returning(monkeypatch):
+def test_launcher_explicit_quit_restores_event_loop_if_close_deferred(monkeypatch):
     spec = importlib.util.spec_from_file_location(
         "quit_test_launcher", Path(__file__).resolve().parents[2] / "main.py",
     )
     launcher = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(launcher)
     window, application, timer = Mock(), Mock(), Mock()
-    window.worker.wait.side_effect = [False, True]
+    window.close.side_effect = [False, True]
     application.exec_.return_value = 0
     monkeypatch.setattr(launcher, "MainWindow", Mock(return_value=window))
     monkeypatch.setattr(launcher, "QApplication", Mock(return_value=application))
@@ -282,8 +387,7 @@ def test_launcher_explicit_app_quit_drains_worker_before_returning(monkeypatch):
         SIGINT=2, getsignal=lambda _: None, signal=Mock(),
     ))
     assert launcher.main() == 0
-    window.close.assert_called_once_with()
-    window.stop_pipeline.assert_called_once_with()
-    assert window.worker.wait.call_count == 2
-    window.worker.wait.assert_called_with(50)
-    application.processEvents.assert_called_once_with()
+    assert window.close.call_count == 2
+    assert application.exec_.call_count == 2
+    window.worker.wait.assert_not_called()
+    application.processEvents.assert_not_called()

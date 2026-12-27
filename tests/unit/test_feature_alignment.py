@@ -9,8 +9,11 @@ from torch import nn
 
 from asl_stereo.models import InferenceEngine, SignSequenceClassifier, save_training_checkpoint
 from asl_stereo.models.feature_alignment import (
-    align_feature_window, canonicalize_dominant_hand, fifo_neutral_context,
-    hand_coordinate_variances, repeated_tail_padding_lengths,
+    align_feature_window,
+    canonicalize_dominant_hand,
+    fifo_neutral_context,
+    hand_coordinate_variances,
+    repeated_tail_padding_lengths,
 )
 from asl_stereo.preprocessing import SlidingWindowBuffer, TemporalBuffer
 from scripts.optimize_model import export_torchscript, load_fp32_classifier, quantize_dynamic_model

@@ -344,7 +344,7 @@ def run(
     class_map_path: Path = PROJECT_ROOT / "configs" / "class_map.json",
     confidence_threshold: float = 0.40,
 ) -> None:
-    import cv2
+    import cv2  # noqa: F401
 
     if front_index < 0 or side_index < 0:
         raise ValueError("camera indices must be non-negative")

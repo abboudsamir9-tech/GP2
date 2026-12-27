@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import time
 import threading
+import time
 from contextlib import ExitStack
 from types import SimpleNamespace
 

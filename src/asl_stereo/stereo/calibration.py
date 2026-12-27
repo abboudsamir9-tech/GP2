@@ -9,6 +9,8 @@ from pathlib import Path
 import numpy as np
 import numpy.typing as npt
 
+from .degeneracy import camera_center
+
 
 @dataclass(frozen=True, slots=True)
 class StereoCalibration:
@@ -45,10 +47,7 @@ class StereoCalibration:
                 except KeyError as error:
                     raise ValueError("NPZ calibration requires P_front and P_side") from error
         elif suffix == ".json":
-            with calibration_path.open("r", encoding="utf-8") as stream:
-                data = json.load(stream)
-            if not isinstance(data, dict) or "P_front" not in data or "P_side" not in data:
-                raise ValueError("JSON calibration requires P_front and P_side")
+            data = _read_json(calibration_path)
             front = data["P_front"]
             side = data["P_side"]
         else:
@@ -56,10 +55,40 @@ class StereoCalibration:
         return cls(P_front=front, P_side=side, source_path=calibration_path)
 
     @classmethod
+    def for_camera_pair(
+        cls, path: Path, pair: tuple[int, int], image_size: tuple[int, int]
+    ) -> "StereoCalibration":
+        """Only use measured projections for the ordered cameras and capture size."""
+        data = _read_json(path)
+        recorded = (data.get("front_camera_index"), data.get("side_camera_index"))
+        if not all(type(index) is int for index in recorded):
+            raise ValueError("camera indices missing or invalid; recalibrate this pair")
+        if recorded != pair:
+            raise ValueError(f"calibrated for cameras {recorded}, using {pair}")
+        if data.get("image_size") != list(image_size):
+            raise ValueError(f"calibration size does not match {image_size[0]}x{image_size[1]}")
+        result = cls(data["P_front"], data["P_side"], path)
+        if not result.available:
+            raise ValueError("missing projection matrices")
+        front = camera_center(result.P_front)
+        side = camera_center(result.P_side)
+        if not np.isfinite([front, side]).all() or np.allclose(front, side):
+            raise ValueError("projection matrices require distinct finite camera centers")
+        return result
+
+    @classmethod
     def from_default(
         cls, path: str | Path = "configs/calibration_params.json"
     ) -> "StereoCalibration":
         return cls.from_file(path)
+
+
+def _read_json(path: Path) -> dict:
+    with path.open("r", encoding="utf-8") as stream:
+        data = json.load(stream)
+    if not isinstance(data, dict) or "P_front" not in data or "P_side" not in data:
+        raise ValueError("JSON calibration requires P_front and P_side")
+    return data
 
 
 def _validated_projection(

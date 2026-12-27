@@ -18,7 +18,13 @@ import numpy as np
 import numpy.typing as npt
 
 from asl_stereo.contracts import JOINT_COUNT, LandmarkFrame
-from .landmark_mapping import HAND_LANDMARK_COUNT, LEFT_HAND_OFFSET, POSE_SOURCE_TO_OUTPUT, RIGHT_HAND_OFFSET
+
+from .landmark_mapping import (
+    HAND_LANDMARK_COUNT,
+    LEFT_HAND_OFFSET,
+    POSE_SOURCE_TO_OUTPUT,
+    RIGHT_HAND_OFFSET,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -26,12 +32,12 @@ LOGGER = logging.getLogger(__name__)
 def _load_solution_modules() -> tuple[Any, Any]:
     """Import legacy Solutions modules without relying on the mp.solutions attribute."""
     try:
-        import mediapipe.solutions.pose as mp_pose
         import mediapipe.solutions.hands as mp_hands
+        import mediapipe.solutions.pose as mp_pose
     except (AttributeError, ImportError):
         try:
-            from mediapipe.python.solutions import pose as mp_pose
             from mediapipe.python.solutions import hands as mp_hands
+            from mediapipe.python.solutions import pose as mp_pose
         except ImportError as error:
             raise ImportError(
                 "MediaPipe Pose/Hands Solutions API is unavailable. "

@@ -6,15 +6,17 @@ from types import SimpleNamespace
 import h5py
 import numpy as np
 
-from scripts.preprocess_dataset import (
-    extract_landmark_trajectory,
-    parse_video_filename,
+import scripts.preprocess_dataset as preprocess_module
+from asl_stereo.preprocessing import (
     prepare_feature_windows,
     recover_tracked_segment_windows,
     slice_feature_windows,
+)
+from scripts.preprocess_dataset import (
+    extract_landmark_trajectory,
+    parse_video_filename,
     write_dataset,
 )
-import scripts.preprocess_dataset as preprocess_module
 from scripts.train_classifier import (
     SequenceDataset,
     load_feature_artifact,

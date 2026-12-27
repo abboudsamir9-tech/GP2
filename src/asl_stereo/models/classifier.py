@@ -8,7 +8,6 @@ from torch import nn
 from .attention import TemporalQueryAttention
 from .feature_alignment import align_feature_window
 
-
 RAW_FEATURE_COUNT = 138
 HAND_KINEMATIC_FEATURE_COUNT = 10
 INTERNAL_FEATURE_COUNT = RAW_FEATURE_COUNT * 2 + HAND_KINEMATIC_FEATURE_COUNT

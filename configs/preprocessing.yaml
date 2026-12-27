@@ -1,7 +1,21 @@
+# Reference copy of defaults that live in the code.
+# This file is NOT read when the program starts. The code next to each group
+# holds the real value; tests/unit/test_config_reference.py fails if the two
+# ever disagree, so this file can be trusted as documentation.
+
+# src/asl_stereo/preprocessing/pipeline.py: PreprocessingConfig
+# The smoothing window must match the data the deployed model was trained on
+# (3 for the V3 model; the V1 and V2 data used 7).
 max_interpolation_gap: 4
-savgol_window_length: 7
+savgol_window_length: 3
 savgol_polyorder: 2
 normalization_epsilon: 1.0e-6
+
+# src/asl_stereo/preprocessing/windows.py
 window_size: 45
 stride: 8
 
+# src/asl_stereo/preprocessing/gesture_segmenter.py: live sign capture
+min_gesture_frames: 8
+end_patience_frames: 8
+max_gesture_frames: 90

@@ -1,11 +1,16 @@
-front_camera_id: 0
-side_camera_id: 1
-front_index: 0
-side_index: 1
+# Reference copy of defaults that live in the code.
+# This file is NOT read when the program starts. The code next to each group
+# holds the real value; tests/unit/test_config_reference.py fails if the two
+# ever disagree, so this file can be trusted as documentation.
+
+# src/ui/dashboard.py: RuntimeSettings, CAMERA_RESOLUTION, CAMERA_FPS
+front_camera_index: 0
+side_camera_index: 1
 stereo_enabled: false
-target_fps: 30
-buffer_size: 1
+resolution: [1280, 720]
+target_fps: 60
+
+# src/asl_stereo/capture: Synchronizer and SyncWatchdog
 sync_tolerance_ms: 40
 watchdog_window_frames: 150
 drop_rate_threshold: 0.05
-

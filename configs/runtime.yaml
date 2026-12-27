@@ -1,6 +1,15 @@
-device: auto
+# Reference copy of defaults that live in the code.
+# This file is NOT read when the program starts. The code next to each group
+# holds the real value; tests/unit/test_config_reference.py fails if the two
+# ever disagree, so this file can be trusted as documentation.
+
+# src/asl_stereo/models/inference.py: inference always runs on the CPU
+device: cpu
+
+# Project requirement from GP1: sign to text in under 500 ms
 latency_target_ms_p95: 500
+
+# Live frames stay in memory: they are never saved and never sent anywhere
 privacy:
   persist_live_frames: false
   transmit_live_frames: false
-

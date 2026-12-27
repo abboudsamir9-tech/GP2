@@ -1,6 +1,7 @@
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
-from types import SimpleNamespace
 
 from asl_stereo.evaluation import (
     count_tracking_loss_episodes,

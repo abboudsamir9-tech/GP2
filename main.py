@@ -2,21 +2,22 @@
 
 from __future__ import annotations
 
-import logging
 import signal
 import sys
-import time
 from pathlib import Path
 
 PROJECT_SRC = Path(__file__).resolve().parent / "src"
 if str(PROJECT_SRC) not in sys.path:
     sys.path.insert(0, str(PROJECT_SRC))
 
+# On Windows, load MediaPipe's native bindings before Qt or the UI package.
+if sys.platform == "win32" and __name__ == "__main__":
+    import mediapipe  # noqa: F401
+
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWidgets import QApplication
 
 from ui import MainWindow
-from ui.dashboard import SHUTDOWN_TIMEOUT_S
 
 
 def main() -> int:
@@ -29,31 +30,19 @@ def main() -> int:
     signal_timer = QTimer()
     signal_timer.timeout.connect(lambda: None)
     signal_timer.start(200)
-    application.aboutToQuit.connect(window.stop_pipeline)
+    application.aboutToQuit.connect(window.close)
     try:
         window.show()
         QTimer.singleShot(0, window.start_pipeline)
-        return application.exec_()
+        # Explicit app.quit() can bypass closeEvent. If close is vetoed, restore
+        # the interactive dashboard until the next quit request. No join here.
+        result = application.exec_()
+        while not window.close():
+            result = application.exec_()
+        return result
     finally:
-        try:
-            window.close()  # Cancel pending restarts, including explicit app.quit().
-            window.stop_pipeline()
-            worker = window.worker
-            if worker is not None:
-                deadline = time.monotonic() + SHUTDOWN_TIMEOUT_S
-                reported = False
-                # Explicit QApplication.quit() can bypass a window close event.
-                # Never destroy a still-running QThread; joins remain bounded.
-                while not worker.wait(50):
-                    application.processEvents()
-                    if time.monotonic() >= deadline and not reported:
-                        logging.getLogger(__name__).warning(
-                            "Waiting for native worker cleanup before exit",
-                        )
-                        reported = True
-        finally:
-            signal_timer.stop()
-            signal.signal(signal.SIGINT, previous_sigint)
+        signal_timer.stop()
+        signal.signal(signal.SIGINT, previous_sigint)
 
 
 if __name__ == "__main__":

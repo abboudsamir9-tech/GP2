@@ -15,8 +15,8 @@ import numpy as np
 from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QCloseEvent
 from PyQt5.QtWidgets import (
-    QDialog,
     QCheckBox,
+    QDialog,
     QDialogButtonBox,
     QFormLayout,
     QFrame,
@@ -37,7 +37,13 @@ from asl_stereo.contracts import TimestampedFrame
 from asl_stereo.landmarks import PoseHandsExtractor, draw_asl_overlay
 from asl_stereo.models import InferenceEngine, SignSequenceClassifier
 from asl_stereo.models.checkpoint import load_class_map
-from asl_stereo.preprocessing import PreprocessingPipeline, SlidingWindowBuffer
+from asl_stereo.models.feature_alignment import align_feature_window
+from asl_stereo.preprocessing import (
+    GestureSegmenter,
+    GestureState,
+    PreprocessingPipeline,
+    clip_feature_windows,
+)
 from asl_stereo.stereo import JointStatus, StereoCalibration, StereoMatcher
 from asl_stereo.translation.confidence_filter import ConfidenceFilter
 
@@ -49,12 +55,17 @@ LOGGER = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CAMERA_INDICES = (0, 1, 2)
 CAMERA_RESOLUTION = (1280, 720)
-CAMERA_FPS = 30.0
+CAMERA_FPS = 60.0
 CAMERA_TIMEOUT_S = 5.0
+SYNC_STALE_MS = 500
+PAIR_FALLBACK_S = 3.0
 GUI_MIN_CONFIDENCE = 0.35
-INFERENCE_STRIDE = 6
 DISPLAY_INTERVAL_S = 1.0 / 60.0
 SHUTDOWN_TIMEOUT_S = 6.0
+SHUTDOWN_FAILURE = (
+    "Shutdown failed: camera or vision cleanup incomplete. "
+    "Start disabled. Press Stop or close again to check for release."
+)
 
 
 @dataclass(slots=True)
@@ -86,11 +97,15 @@ class PipelineWorker(QThread):
         super().__init__(parent)
         self.settings = replace(settings)
         self.inference_engine = inference_engine
-        self.calibration = calibration or StereoCalibration.from_default()
+        self.calibration = calibration  # Load disk calibration after front-camera discovery.
+        self._fallback_reason = ""
+        self._last_sync_state: str | None = None
         self._camera_factory = camera_factory
         self._extractor_factory = extractor_factory
         self._stop_event = threading.Event()
         self._resource_lock = threading.RLock()
+        self.shutdown_deadline: float | None = None
+        self._pending_vision: threading.Thread | None = None
         self._front_camera: CameraWorker | None = None
         self._side_camera: CameraWorker | None = None
         # Retain handles even while start() is negotiating a device, or after
@@ -98,8 +113,6 @@ class PipelineWorker(QThread):
         self._owned_cameras: list[CameraWorker] = []
         self._threshold_lock = threading.Lock()
         self._confidence_threshold = max(settings.confidence_threshold, GUI_MIN_CONFIDENCE)
-        self._buffer_full_logged = False
-        self._invalid_window_count = 0
         self._frame_mailbox_lock = threading.Lock()
         self._latest_frames: tuple[np.ndarray, np.ndarray] | None = None
         self._frame_signal_pending = False
@@ -109,6 +122,7 @@ class PipelineWorker(QThread):
         self._extraction_times: deque[float] = deque(maxlen=45)
         self._extraction_fps = 0.0
         self._last_telemetry_at = 0.0
+        self._last_gesture_state: str | None = None
         self._last_console_at = 0.0
         self._last_confirmed_confidence = 0.0
         self._last_inference_latency_ms = 0.0
@@ -140,14 +154,19 @@ class PipelineWorker(QThread):
 
     @pyqtSlot()
     def stop(self) -> None:
-        """Request non-blocking shutdown from any thread."""
-        self._stop_event.set()
-        self.requestInterruption()
+        """The first cancellation starts the single budget, including startup."""
         with self._resource_lock:
+            if self.shutdown_deadline is not None:
+                return
+            self.shutdown_deadline = time.monotonic() + SHUTDOWN_TIMEOUT_S
+            self._stop_event.set()
             cameras = tuple(self._owned_cameras)
+        self.requestInterruption()
         for camera in cameras:
             request_stop = getattr(camera, "request_stop", None)
-            if callable(request_stop):
+            if isinstance(camera, CameraWorker):
+                camera.request_stop(deadline=self.shutdown_deadline)
+            elif callable(request_stop):
                 request_stop()
 
     def _open_camera(
@@ -187,10 +206,11 @@ class PipelineWorker(QThread):
             )
             return camera, first_frame
         except Exception:
-            try:
-                camera.stop()
-            except Exception:
-                LOGGER.debug("Camera cleanup failed", exc_info=True)
+            if not self._stop_event.is_set():
+                try:
+                    camera.stop()
+                except Exception:
+                    LOGGER.debug("Camera cleanup failed", exc_info=True)
             raise
 
     def _load_default_engine(self) -> None:
@@ -223,6 +243,54 @@ class PipelineWorker(QThread):
             print(f"[GUI INFO] Loaded model: {artifact}", flush=True)
             return
         raise RuntimeError("No usable model artifact. " + "; ".join(failures))
+
+    def _single_camera(self, reason: str) -> None:
+        self._fallback_reason = reason
+        with self._resource_lock:
+            self._side_camera = None
+        if self.settings.stereo_enabled:
+            LOGGER.warning("Single-camera fallback: %s", reason)
+        self.telemetry_ready.emit({"single_camera": True, "fallback_reason": reason,
+                                   "confidence": self._last_confirmed_confidence})
+
+    def _open_side_camera(
+        self, front_index: int, front: TimestampedFrame
+    ) -> tuple[CameraWorker | None, TimestampedFrame | None]:
+        side_index = self.settings.side_camera_index
+        if not self.settings.stereo_enabled:
+            self._single_camera("Stereo disabled")
+            return None, None
+        if side_index == front_index:
+            self._single_camera(f"Both views use camera {front_index}. Select different cameras.")
+            return None, None
+        size = front.frame_buffer.shape[1::-1]
+        if self.calibration is None:
+            try:
+                self.calibration = StereoCalibration.for_camera_pair(
+                    PROJECT_ROOT / "configs" / "calibration_params.json",
+                    (front_index, side_index), size,
+                )
+            except FileNotFoundError:
+                self._single_camera("Stereo calibration unavailable: calibration_params.json missing")
+                return None, None
+            except (OSError, ValueError, TypeError, OverflowError, np.linalg.LinAlgError) as error:
+                self._single_camera(f"Invalid stereo calibration: {error}")
+                return None, None
+        if not self.calibration.available:
+            self._single_camera("Stereo calibration unavailable")
+            return None, None
+        try:
+            camera, frame = self._open_camera(side_index, "side")
+        except Exception as error:
+            self._single_camera(f"Side camera {side_index} unavailable: {error}")
+            return None, None
+        if frame.frame_buffer.shape[1::-1] != size:
+            self._single_camera(f"Side camera {side_index} resolution differs from front camera")
+            camera.request_stop()
+            return None, None
+        with self._resource_lock:
+            self._side_camera = camera
+        return camera, frame
 
     def run(self) -> None:
         front_camera: CameraWorker | None = None
@@ -257,30 +325,7 @@ class PipelineWorker(QThread):
             with self._resource_lock:
                 self._front_camera = front_camera
 
-            first_side = None
-            if not self.calibration.available:
-                LOGGER.warning("Stereo calibration unavailable; entering single-camera fallback")
-            if (self.settings.stereo_enabled and self.calibration.available
-                    and self.settings.side_camera_index != selected_front):
-                try:
-                    side_camera, first_side = self._open_camera(
-                        self.settings.side_camera_index, "side"
-                    )
-                    with self._resource_lock:
-                        self._side_camera = side_camera
-                except Exception as error:
-                    LOGGER.warning("Side camera unavailable: %s", error)
-                    print(f"[GUI WARNING] Side camera unavailable: {error}", flush=True)
-                    if side_camera is not None:
-                        try:
-                            side_camera.stop()
-                        except Exception:
-                            LOGGER.debug("Side-camera cleanup failed", exc_info=True)
-                        side_camera = None
-            if side_camera is None:
-                print("[GUI INFO] [SINGLE-CAMERA FALLBACK]", flush=True)
-                with self._resource_lock:
-                    self._side_camera = None
+            side_camera, first_side = self._open_side_camera(selected_front, first_front)
 
             if self._stop_event.is_set():
                 return
@@ -301,12 +346,25 @@ class PipelineWorker(QThread):
         finally:
             self._shutdown_resources(vision_thread)
 
+    @property
+    def cleanup_complete(self) -> bool:
+        """Only inspect retained children once the parent has actually joined."""
+        if self.isRunning() or not self.wait(0):
+            return False
+        if self._pending_vision is not None and self._pending_vision.is_alive():
+            return False
+        return all(
+            isinstance(camera, CameraWorker) and camera.shutdown_complete
+            for camera in self._owned_cameras
+        )
+
     def _shutdown_resources(self, vision_thread: threading.Thread | None) -> None:
-        """Join children off the UI thread; never report finished over live children."""
+        """Join once off the UI thread. Retain unfinished children on failure."""
         self.stop()
         with self._resource_lock:
             pending_cameras = list(self._owned_cameras)
-        deadline = time.monotonic() + SHUTDOWN_TIMEOUT_S
+        deadline = self.shutdown_deadline
+        assert deadline is not None
 
         def stop_camera(camera, timeout: float) -> bool:
             try:
@@ -324,25 +382,14 @@ class PipelineWorker(QThread):
         )]
         if vision_thread is not None:
             vision_thread.join(max(0.0, deadline - time.monotonic()))
-        vision_alive = vision_thread is not None and vision_thread.is_alive()
-        if pending_cameras or vision_alive:
-            message = "Shutdown delayed by a native worker; waiting for resource cleanup"
-            LOGGER.warning(message)
-            self.error_occurred.emit(message)
-        # Native calls cannot safely be killed in-process. Retain the parent
-        # worker and responsive window until actual cleanup, with bounded joins.
-        while pending_cameras or vision_alive:
-            pending_cameras = [camera for camera in pending_cameras
-                               if not stop_camera(camera, 0.05)]
-            if vision_thread is not None:
-                vision_thread.join(0.05)
-                vision_alive = vision_thread.is_alive()
-            if pending_cameras or vision_alive:
-                time.sleep(0.05)
+        self._pending_vision = vision_thread if vision_thread and vision_thread.is_alive() else None
         with self._resource_lock:
             self._front_camera = None
             self._side_camera = None
-            self._owned_cameras.clear()
+            self._owned_cameras = pending_cameras
+        if pending_cameras or self._pending_vision is not None:
+            LOGGER.error("Shutdown failed: camera or vision cleanup incomplete")
+            self.error_occurred.emit(SHUTDOWN_FAILURE)
         with self._frame_mailbox_lock:
             self._latest_frames = None
             self._frame_signal_pending = False
@@ -366,32 +413,25 @@ class PipelineWorker(QThread):
             watchdog = SyncWatchdog(purge_callback=synchronizer.purge)
             matcher = StereoMatcher(self.calibration, fallback_scope="frame")
             preprocessor = PreprocessingPipeline()
-            window_buffer = SlidingWindowBuffer(
-                stride=INFERENCE_STRIDE,
-                align_features=bool(getattr(self.inference_engine, "feature_alignment_enabled", False)),
-            )
+            segmenter = GestureSegmenter()
             frame_count = 0
             fps_started = time.perf_counter()
             last_front_time = time.monotonic()
             last_pair_time = last_front_time
+            last_side_time = last_front_time
             previous_sync_rejects = 0
 
             while not self._stop_event.is_set():
                 if not front_camera.is_running:
                     raise RuntimeError(f"front camera stopped: {front_camera.last_error!r}")
                 if side_camera is not None and not side_camera.is_running:
-                    LOGGER.warning("Side camera stopped; entering single-camera fallback")
+                    self._single_camera(f"Side camera {self.settings.side_camera_index} stopped")
                     side_camera = None
                     if side_extractor is not None:
                         side_extractor.close()
                         side_extractor = None
                     synchronizer.purge()
-                    window_buffer.reset()
-                    self._buffer_full_logged = False
-                    self._invalid_window_count = 0
-                    with self._resource_lock:
-                        self._side_camera = None
-
+                    segmenter.reset()
                 if side_camera is None:
                     front_frame = first_front or front_camera.get_frame(timeout=0.01)
                     first_front = None
@@ -402,7 +442,7 @@ class PipelineWorker(QThread):
                     last_front_time = time.monotonic()
                     self._process_single_frame(
                         front_frame, front_extractor, preprocessor,
-                        window_buffer, frame_count, fps_started,
+                        segmenter, frame_count, fps_started,
                     )
                     frame_count += 1
                     continue
@@ -418,6 +458,7 @@ class PipelineWorker(QThread):
                 side_frame = first_side or side_camera.get_frame(timeout=0.01)
                 first_side = None
                 if side_frame is not None:
+                    last_side_time = time.monotonic()
                     pair = synchronizer.add_side(side_frame)
                     if pair is not None:
                         pairs.append(pair)
@@ -433,37 +474,41 @@ class PipelineWorker(QThread):
                     watchdog.next_pair_index()
                     self._process_pair(
                         pair, front_extractor, side_extractor, matcher,
-                        preprocessor, window_buffer, watchdog,
+                        preprocessor, segmenter, watchdog,
                         frame_count, fps_started,
                     )
                     frame_count += 1
 
                 if watchdog.should_purge():
                     watchdog.purge()
-                    window_buffer.reset()
-                    self._buffer_full_logged = False
-                    self._invalid_window_count = 0
+                    segmenter.reset()
                     previous_sync_rejects = synchronizer.sync_rejects
                 if not pairs:
                     if time.monotonic() - last_front_time > CAMERA_TIMEOUT_S:
                         raise RuntimeError("front camera stopped delivering frames")
-                    if time.monotonic() - last_pair_time > 3.0:
-                        print("[GUI WARNING] No synchronized pairs; entering "
-                              "[SINGLE-CAMERA FALLBACK]", flush=True)
-                        try:
-                            side_camera.stop()
-                        except Exception:
-                            LOGGER.debug("Side-camera cleanup failed", exc_info=True)
+                    now = time.monotonic()
+                    if now - last_pair_time >= PAIR_FALLBACK_S:
+                        reason = (
+                            f"Side camera {self.settings.side_camera_index} stopped delivering frames"
+                            if now - last_side_time >= PAIR_FALLBACK_S
+                            else f"No synchronized pairs for {PAIR_FALLBACK_S:g} seconds"
+                        )
+                        self._single_camera(reason)
+                        side_camera.request_stop()
                         side_camera = None
                         if side_extractor is not None:
                             side_extractor.close()
                             side_extractor = None
                         synchronizer.purge()
-                        window_buffer.reset()
-                        self._buffer_full_logged = False
-                        self._invalid_window_count = 0
-                        with self._resource_lock:
-                            self._side_camera = None
+                        segmenter.reset()
+                    elif new_rejects or now - last_pair_time >= SYNC_STALE_MS / 1000:
+                        # No pair means there is no measured delta to display.
+                        self._publish_telemetry({
+                            "sync_lost": True,
+                            "fps": self._extraction_fps,
+                            "confidence": self._last_confirmed_confidence,
+                            "watchdog_drop_rate": watchdog.drop_rate,
+                        })
         except Exception as error:
             if not self._stop_event.is_set():
                 LOGGER.exception("Vision worker failed")
@@ -514,7 +559,7 @@ class PipelineWorker(QThread):
         side_extractor: PoseHandsExtractor,
         matcher: StereoMatcher,
         preprocessor: PreprocessingPipeline,
-        window_buffer: SlidingWindowBuffer,
+        segmenter: GestureSegmenter,
         watchdog: SyncWatchdog,
         frame_count: int,
         fps_started: float,
@@ -545,12 +590,11 @@ class PipelineWorker(QThread):
             side_pixels,
             front_fallback=front_landmarks.coordinates,
         )
-        tensor = window_buffer.append_landmarks(
-            fused.coordinates,
+        confidence = self._classify_gesture(
+            segmenter.append(fused.coordinates),
+            preprocessor,
             timestamp_ns=max(pair.front.timestamp_ns, pair.side.timestamp_ns),
-            preprocessor=preprocessor,
         )
-        confidence = self._run_inference(tensor, window_buffer)
 
         fps = self._record_extraction()
         triangulated = any(status is JointStatus.TRIANGULATED for status in fused.statuses)
@@ -563,6 +607,8 @@ class PipelineWorker(QThread):
                 "fusion_status": "Triangulated" if triangulated else "Fallback",
                 "mediapipe_tracking": tracking,
                 "confidence": confidence,
+                "gesture_state": segmenter.state.value,
+                "gesture_recording": segmenter.state is GestureState.RECORDING,
             }
         )
 
@@ -571,7 +617,7 @@ class PipelineWorker(QThread):
         frame,
         front_extractor: PoseHandsExtractor,
         preprocessor: PreprocessingPipeline,
-        window_buffer: SlidingWindowBuffer,
+        segmenter: GestureSegmenter,
         frame_count: int,
         fps_started: float,
     ) -> None:
@@ -584,12 +630,11 @@ class PipelineWorker(QThread):
             self._front_overlay_results = front_extractor.last_results
             self._side_overlay_results = None
 
-        tensor = window_buffer.append_landmarks(
-            landmarks.coordinates,
+        confidence = self._classify_gesture(
+            segmenter.append(landmarks.coordinates),
+            preprocessor,
             timestamp_ns=frame.timestamp_ns,
-            preprocessor=preprocessor,
         )
-        confidence = self._run_inference(tensor, window_buffer)
         fps = self._record_extraction()
         self._publish_telemetry(
             {
@@ -598,8 +643,11 @@ class PipelineWorker(QThread):
                 "watchdog_drop_rate": 0.0,
                 "fusion_status": "[SINGLE-CAMERA FALLBACK]",
                 "single_camera": True,
+                "fallback_reason": self._fallback_reason,
                 "mediapipe_tracking": bool(landmarks.hand_presence.any()),
                 "confidence": confidence,
+                "gesture_state": segmenter.state.value,
+                "gesture_recording": segmenter.state is GestureState.RECORDING,
             }
         )
 
@@ -620,8 +668,16 @@ class PipelineWorker(QThread):
         values["capture_fps"] = capture_fps
         values["extraction_fps"] = self._extraction_fps
         values["inference_latency_ms"] = self._last_inference_latency_ms
-        if now - self._last_telemetry_at >= 0.2:
+        # Loss and recovery must survive the normal 5 Hz telemetry throttle.
+        state = ("single" if values.get("single_camera") else
+                 "lost" if values.get("sync_lost") else "paired")
+        # Preserve short waiting -> recording transitions between identical signs.
+        gesture = values.get("gesture_state")
+        if (state != self._last_sync_state or gesture != self._last_gesture_state
+                or now - self._last_telemetry_at >= 0.2):
             self.telemetry_ready.emit(values)
+            self._last_sync_state = state
+            self._last_gesture_state = gesture
             self._last_telemetry_at = now
         if now - self._last_console_at >= 1.0:
             print(
@@ -632,34 +688,43 @@ class PipelineWorker(QThread):
             )
             self._last_console_at = now
 
-    def _run_inference(
-        self, tensor, window_buffer: SlidingWindowBuffer
+    def _classify_gesture(
+        self,
+        clip: np.ndarray | None,
+        preprocessor: PreprocessingPipeline,
+        *,
+        timestamp_ns: int,
     ) -> float:
-        if (
-            window_buffer.raw_frame_count == window_buffer.window_size
-            and not self._buffer_full_logged
-        ):
-            print(
-                f"[GUI DEBUG] Temporal buffer reached "
-                f"{window_buffer.window_size} frames",
-                flush=True,
-            )
-            self._buffer_full_logged = True
-        if tensor is None:
-            if window_buffer.raw_frame_count == window_buffer.window_size:
-                self._invalid_window_count += 1
-                if self._invalid_window_count == 1 or self._invalid_window_count % 30 == 0:
-                    print(
-                        "[GUI DEBUG] Full window is not yet finite; waiting for "
-                        "visible shoulders, elbows, and an active hand",
-                        flush=True,
-                    )
+        """Classify one finished sign and emit it if the model is sure enough.
+
+        ``clip`` is ``None`` on every frame where no sign has just ended.  A
+        finished clip goes through the same window builder as the training
+        data, and the window scores are averaged exactly like the per-video
+        vote used in evaluation.
+        """
+        if clip is None:
             return self._last_confirmed_confidence
         if self.inference_engine is None:
             raise RuntimeError("Inference engine is not initialized")
-        self._invalid_window_count = 0
-        result = self.inference_engine.predict(tensor)
-        self._last_inference_latency_ms = result.latency_ms
+        import torch
+
+        windows = clip_feature_windows(clip, pipeline=preprocessor)
+        if len(windows) == 0:
+            print(
+                "[GUI DEBUG] Sign ignored: tracking was lost for too long "
+                f"({len(clip)} frames)",
+                flush=True,
+            )
+            return self._last_confirmed_confidence
+        tensor = torch.from_numpy(windows)
+        if getattr(self.inference_engine, "feature_alignment_enabled", False):
+            tensor = align_feature_window(tensor)
+        results = [
+            self.inference_engine.predict(window.unsqueeze(0)) for window in tensor
+        ]
+        probabilities = np.mean([result.probabilities for result in results], axis=0)
+        latency_ms = float(sum(result.latency_ms for result in results))
+        self._last_inference_latency_ms = latency_ms
         with self._threshold_lock:
             threshold = self._confidence_threshold
         labels = tuple(
@@ -670,26 +735,22 @@ class PipelineWorker(QThread):
             confidence_threshold=threshold,
             margin_threshold=InferenceEngine.MIN_MARGIN,
         ).apply(
-            result.probabilities,
+            probabilities,
             labels,
-            inference_duration_ms=result.latency_ms,
-            window_end_timestamp_ns=window_buffer.last_window_end_timestamp_ns or 0,
+            inference_duration_ms=latency_ms,
+            window_end_timestamp_ns=timestamp_ns,
         )
         print(
-            f"[GUI DEBUG] Inference: {result.predicted_gloss} "
-            f"conf={result.confidence_score:.2f} margin={decision.margin:.2f} "
-            f"latency={result.latency_ms:.1f}ms "
+            f"[GUI DEBUG] Sign ({len(clip)} frames, {len(windows)} window(s)): "
+            f"{decision.label} conf={decision.top1_confidence:.2f} "
+            f"margin={decision.margin:.2f} latency={latency_ms:.1f}ms "
             f"status={'ACCEPTED' if decision.accepted else decision.rejection_reason}",
             flush=True,
         )
         if decision.accepted:
-            self._last_confirmed_confidence = result.confidence_score
-            print(
-                f"[GUI DEBUG] Emitting gloss signal: '{result.predicted_gloss}'",
-                flush=True,
-            )
+            self._last_confirmed_confidence = decision.top1_confidence
             self.prediction_ready.emit(
-                result.predicted_gloss, result.confidence_score, result.latency_ms
+                decision.label, decision.top1_confidence, latency_ms
             )
         return self._last_confirmed_confidence
 
@@ -781,11 +842,14 @@ class MainWindow(QMainWindow):
         self._stopping = False
         self._close_requested = False
         self._restart_after_stop = False
-        self._shutdown_deadline = 0.0
         self._shutdown_timeout_reported = False
         self._shutdown_timer = QTimer(self)
         self._shutdown_timer.setInterval(50)
         self._shutdown_timer.timeout.connect(self._poll_shutdown)
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setSingleShot(True)
+        self._sync_timer.setTimerType(Qt.PreciseTimer)
+        self._sync_timer.timeout.connect(self._sync_expired)
         self.setWindowTitle("Live ASL Stereo Translator")
         self.resize(1500, 850)
         self._build_ui()
@@ -805,13 +869,20 @@ class MainWindow(QMainWindow):
         status_layout = QVBoxLayout(status_panel)
         status_layout.addWidget(QLabel("SYSTEM STATUS"))
         self.sync_badge = _status_badge("Camera Sync", "Idle")
+        self.fallback_label = QLabel()
+        self.fallback_label.setTextFormat(Qt.PlainText)
+        self.fallback_label.setWordWrap(True)
+        self.fallback_label.hide()
         self.tracking_badge = _status_badge("MediaPipe", "Idle")
         self.fusion_badge = _status_badge("Stereo Fusion", "Idle")
+        self.capture_badge = _status_badge("Sign Capture", "Idle")
         self.fps_label = QLabel("0.0 FPS")
         for widget in (
             self.sync_badge,
+            self.fallback_label,
             self.tracking_badge,
             self.fusion_badge,
+            self.capture_badge,
             self.fps_label,
         ):
             status_layout.addWidget(widget)
@@ -887,9 +958,10 @@ class MainWindow(QMainWindow):
     def start_pipeline(self) -> None:
         if self._stopping or self._close_requested:
             return
-        if self.worker is not None and self.worker.isRunning():
+        if self.worker is not None and not self.worker.cleanup_complete:
             return
         self.worker = self._worker_factory(replace(self.settings))
+        self._reset_stereo_status("Waiting")
         self.worker.frames_ready.connect(self._update_frames)
         self.worker.prediction_ready.connect(self._handle_prediction)
         self.worker.telemetry_ready.connect(self._update_telemetry)
@@ -905,37 +977,52 @@ class MainWindow(QMainWindow):
         if worker is None:
             return
         if not self._stopping:
-            self._shutdown_deadline = time.monotonic() + SHUTDOWN_TIMEOUT_S
+            self._stopping = True
+            self._reset_stereo_status("Stopping")
             self._shutdown_timeout_reported = False
-        self._stopping = True
-        self.start_button.setEnabled(False)
-        self.stop_button.setEnabled(False)
-        worker.stop()
-        self._shutdown_timer.start()
+            self.start_button.setEnabled(False)
+            self.stop_button.setEnabled(False)
+            worker.stop()
         self._poll_shutdown()
+
+    def _shutdown_failed(self) -> None:
+        self._shutdown_timer.stop()
+        self._stopping = True
+        self._restart_after_stop = False
+        self.start_button.setEnabled(False)
+        self.stop_button.setEnabled(True)
+        if not self._shutdown_timeout_reported:
+            self._shutdown_timeout_reported = True
+            LOGGER.error(SHUTDOWN_FAILURE)
+        self.prediction_detail.setText(SHUTDOWN_FAILURE)
 
     @pyqtSlot()
     def _poll_shutdown(self) -> None:
         worker = self.worker
-        if worker is None or (not worker.isRunning() and worker.wait(0)):
-            self._worker_finished()
-        elif time.monotonic() >= self._shutdown_deadline and not self._shutdown_timeout_reported:
-            self._shutdown_timeout_reported = True
-            message = "Shutdown delayed; waiting for camera/tracker cleanup"
-            LOGGER.warning(message)
-            self.prediction_detail.setText(message)
+        if worker is None or worker.cleanup_complete:
+            self._finish_shutdown()
+            return
+        deadline = worker.shutdown_deadline
+        if (deadline is not None and time.monotonic() >= deadline) or worker.wait(0):
+            self._shutdown_failed()
+            return
+        if deadline is not None:
+            remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+            self._shutdown_timer.start(min(50, remaining_ms))
 
     @pyqtSlot()
     def open_settings(self) -> None:
         old_front = self.settings.front_camera_index
         old_side = self.settings.side_camera_index
+        old_stereo = self.settings.stereo_enabled
         dialog = SettingsDialog(self.settings, self)
         if dialog.exec_() != QDialog.Accepted:
             return
-        if self.worker is not None and self.worker.isRunning():
+        if not self._stopping and self.worker is not None and self.worker.isRunning():
             cameras_changed = (
                 old_front != self.settings.front_camera_index
                 or old_side != self.settings.side_camera_index
+                or old_stereo != self.settings.stereo_enabled
             )
             if cameras_changed:
                 self._restart_after_stop = True
@@ -967,6 +1054,8 @@ class MainWindow(QMainWindow):
 
     @pyqtSlot(str, float, float)
     def _handle_prediction(self, gloss: str, confidence: float, latency_ms: float) -> None:
+        if self._stopping or self._close_requested:
+            return  # A late inference must not overwrite the failure status.
         if self.sender() is not None and self.sender() is not self.worker:
             return
         print(
@@ -986,12 +1075,37 @@ class MainWindow(QMainWindow):
             flush=True,
         )
 
+    def _reset_stereo_status(self, status: str) -> None:
+        self._sync_timer.stop()
+        self.fallback_label.clear()
+        self.fallback_label.hide()
+        _set_badge(self.sync_badge, "Camera Sync", status, False)
+        _set_badge(self.fusion_badge, "Stereo Fusion", status, False)
+
+    def _sync_expired(self) -> None:
+        # The vision thread may itself be stalled, so expire stale status in Qt.
+        _set_badge(self.sync_badge, "Camera Sync", "Desynced", False)
+        _set_badge(self.fusion_badge, "Stereo Fusion", "Waiting for sync", False)
+
     @pyqtSlot(dict)
     def _update_telemetry(self, telemetry: dict[str, Any]) -> None:
-        if self.sender() is not None and self.sender() is not self.worker:
+        if self._stopping or (self.sender() is not None and self.sender() is not self.worker):
             return
+        gesture = telemetry.get("gesture_state")
+        self.ticker.observe_gesture(
+            idle=gesture == GestureState.WAITING.value,
+            recording=gesture == GestureState.RECORDING.value,
+        )
         confidence = float(telemetry.get("confidence", self._last_confidence))
         display = map_telemetry(telemetry, confidence=confidence)
+        self.fallback_label.setText(display.fallback_reason)
+        self.fallback_label.setVisible(bool(display.fallback_reason))
+        self._sync_timer.stop()
+        if telemetry.get("sync_lost"):
+            self._sync_expired()
+            return
+        if display.sync_ok:
+            self._sync_timer.start(SYNC_STALE_MS)
         _set_badge(self.sync_badge, "Camera Sync", display.sync_text, display.sync_ok)
         _set_badge(
             self.tracking_badge,
@@ -1005,12 +1119,21 @@ class MainWindow(QMainWindow):
             display.fusion_text,
             display.fusion_ok,
         )
+        _set_badge(
+            self.capture_badge,
+            "Sign Capture",
+            display.capture_text,
+            display.capture_ok,
+        )
         self.fps_label.setText(f"{display.fps_text} | Display {self._display_fps:.1f} FPS")
         self.confidence_bar.setValue(display.confidence_percent)
 
     @pyqtSlot(str)
     def _show_error(self, message: str) -> None:
         if self.sender() is not None and self.sender() is not self.worker:
+            return
+        if message == SHUTDOWN_FAILURE:
+            self._shutdown_failed()
             return
         if self._stopping or self._close_requested:
             LOGGER.error("Shutdown: %s", message)
@@ -1020,19 +1143,18 @@ class MainWindow(QMainWindow):
 
     @pyqtSlot()
     def _worker_finished(self) -> None:
-        sender = self.sender()
-        # Timer callbacks are also allowed; stale workers are not.
-        if sender is not None and sender not in (self.worker, self._shutdown_timer):
+        if self.sender() is not None and self.sender() is not self.worker:
             return
-        if self.worker is not None and (self.worker.isRunning() or not self.worker.wait(0)):
-            if not self._stopping:
-                self._stopping = True
-                self._shutdown_deadline = time.monotonic() + SHUTDOWN_TIMEOUT_S
-                self._shutdown_timeout_reported = False
-                self.start_button.setEnabled(False)
-                self.stop_button.setEnabled(False)
-            self._shutdown_timer.start()
+        if self.worker is not None and not self.worker.cleanup_complete:
+            self.stop_pipeline()
             return
+        self._finish_shutdown()
+
+    def _finish_shutdown(self) -> None:
+        self._reset_stereo_status("Idle")
+        if self._shutdown_timeout_reported:
+            self.prediction_detail.setText("Shutdown complete")
+            self._shutdown_timeout_reported = False
         self._shutdown_timer.stop()
         self._stopping = False
         self.start_button.setEnabled(not self._close_requested)
@@ -1046,7 +1168,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         self._close_requested = True
         self._restart_after_stop = False
-        if self.worker is not None and (self.worker.isRunning() or not self.worker.wait(0)):
+        if self.worker is not None and not self.worker.cleanup_complete:
             event.ignore()
             self.stop_pipeline()
             return

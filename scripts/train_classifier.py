@@ -7,7 +7,6 @@ import json
 import logging
 import math
 import os
-import random
 import subprocess
 import sys
 from pathlib import Path
@@ -17,7 +16,7 @@ import numpy as np
 import numpy.typing as npt
 import torch
 from torch import nn
-from torch.utils.data import DataLoader, Dataset, Subset
+from torch.utils.data import DataLoader, Dataset
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -27,14 +26,8 @@ if str(SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(SOURCE_ROOT))
 
 from asl_stereo.contracts import FEATURE_COUNT
-from asl_stereo.dataset import LandmarkAugmentor, load_grouped_windows, split_grouped_windows
+from asl_stereo.dataset import LandmarkAugmentor
 from asl_stereo.models import SignSequenceClassifier, align_feature_window
-from asl_stereo.models.checkpoint import (
-    load_class_map,
-    load_model_weights,
-    save_training_checkpoint,
-)
-
 
 WINDOW_SIZE = 45
 

@@ -194,6 +194,7 @@ def export_calibration(
     *,
     board_size: tuple[int, int],
     square_size_mm: float,
+    camera_pair: tuple[int, int],
 ) -> None:
     json_output = Path(json_path)
     npz_output = Path(npz_path)
@@ -202,6 +203,8 @@ def export_calibration(
     payload: dict[str, Any] = {
         "schema_version": 1,
         "created_unix_ns": time.time_ns(),
+        "front_camera_index": camera_pair[0],
+        "side_camera_index": camera_pair[1],
         "board_size_internal_corners": list(board_size),
         "square_size_mm": square_size_mm,
         "image_size": list(result.image_size),
@@ -263,8 +266,12 @@ def run_interactive(args: argparse.Namespace) -> int:
         args.square_size_mm,
     )
     try:
-        with CameraWorker(args.front_camera, camera_id="front") as front_camera, CameraWorker(
-            args.side_camera, camera_id="side"
+        # Request the dashboard's capture size. Export the actual measured size.
+        resolution = (1280, 720)
+        with CameraWorker(
+            args.front_camera, camera_id="front", resolution=resolution
+        ) as front_camera, CameraWorker(
+            args.side_camera, camera_id="side", resolution=resolution
         ) as side_camera:
             while True:
                 pair = None
@@ -340,6 +347,7 @@ def run_interactive(args: argparse.Namespace) -> int:
                         args.npz_output,
                         board_size=board_size,
                         square_size_mm=args.square_size_mm,
+                        camera_pair=(args.front_camera, args.side_camera),
                     )
                     LOGGER.info("Wrote %s and %s", args.json_output, args.npz_output)
                     return 0

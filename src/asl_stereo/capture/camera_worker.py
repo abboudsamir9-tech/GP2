@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import queue
 import logging
+import queue
 import sys
 import threading
 import time
@@ -433,8 +433,22 @@ class CameraWorker:
             except queue.Empty:
                 break
 
-    def request_stop(self) -> None:
+    @property
+    def shutdown_complete(self) -> bool:
+        """Observe late native completion without joining or attempting another release."""
+        with self._state_lock:
+            return (
+                self._stop_event.is_set()
+                and not any(t and t.is_alive() for t in (self._thread, self._release_thread))
+                and self._release_error is None
+            )
+
+    def request_stop(self, *, deadline: float | None = None) -> None:
         """Signal shutdown without blocking the calling thread."""
+        if deadline is not None:
+            # A cancelled start() also joins the producer. Its warmup budget
+            # must not extend the owning pipeline's shutdown deadline.
+            self._startup_deadline = min(self._startup_deadline, deadline)
         self._stop_event.set()
         self._ready_event.set()
 

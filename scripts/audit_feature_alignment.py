@@ -20,8 +20,13 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from asl_stereo.dataset.comparison_protocol import freeze_existing_partitions, load_partition
 from asl_stereo.models.checkpoint import load_class_map
-from asl_stereo.preprocessing import PreprocessingConfig, PreprocessingPipeline, SlidingWindowBuffer
-from scripts.preprocess_dataset import discover_videos, extract_landmark_trajectory, prepare_feature_windows
+from asl_stereo.preprocessing import (
+    PreprocessingConfig,
+    PreprocessingPipeline,
+    SlidingWindowBuffer,
+    prepare_feature_windows,
+)
+from scripts.preprocess_dataset import discover_videos, extract_landmark_trajectory
 
 
 def _synthetic_trajectory(length=45):
@@ -71,7 +76,7 @@ def alignment_checks() -> dict:
             "explanation": "Full-clip context fills the gap; rolling context can classify a trailing tracking loss as neutral absence. Parameters match, outputs can differ.",
         },
         "buffer_default_window_size": buffer.window_size, "buffer_default_stride": buffer.stride,
-        "gui_and_harness_runtime_stride": 6,
+        "harness_runtime_stride": 6,
     }
 
 

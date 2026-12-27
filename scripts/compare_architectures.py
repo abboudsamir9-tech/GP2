@@ -30,8 +30,14 @@ from asl_stereo.dataset.comparison_protocol import freeze_existing_partitions, l
 from asl_stereo.models.checkpoint import load_checkpoint, load_class_map, save_training_checkpoint
 from asl_stereo.models.comparison import MODEL_SPECS, build_comparison_model
 from scripts.train_classifier import (
-    SequenceDataset, build_evaluation_report, build_warmup_cosine_scheduler,
-    compute_class_weights, evaluate, macro_f1_from_report, predict_test_windows, run_epoch,
+    SequenceDataset,
+    build_evaluation_report,
+    build_warmup_cosine_scheduler,
+    compute_class_weights,
+    evaluate,
+    macro_f1_from_report,
+    predict_test_windows,
+    run_epoch,
 )
 
 

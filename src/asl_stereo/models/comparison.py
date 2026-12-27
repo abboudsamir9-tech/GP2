@@ -7,7 +7,9 @@ from torch import nn
 
 from .attention import TemporalQueryAttention
 from .classifier import (
-    INTERNAL_FEATURE_COUNT, SignSequenceClassifier, _validate_sequence,
+    INTERNAL_FEATURE_COUNT,
+    SignSequenceClassifier,
+    _validate_sequence,
     temporal_hand_features,
 )
 

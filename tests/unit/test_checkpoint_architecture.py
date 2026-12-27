@@ -4,9 +4,13 @@ import pytest
 import torch
 
 from asl_stereo.models import (
-    CompactPreLNTransformerClassifier, SignSequenceClassifier,
-    hand_aperture_features, hand_closure_features, position_velocity_features,
-    save_training_checkpoint, temporal_hand_features,
+    CompactPreLNTransformerClassifier,
+    SignSequenceClassifier,
+    hand_aperture_features,
+    hand_closure_features,
+    position_velocity_features,
+    save_training_checkpoint,
+    temporal_hand_features,
 )
 from scripts.optimize_model import load_fp32_classifier
 
