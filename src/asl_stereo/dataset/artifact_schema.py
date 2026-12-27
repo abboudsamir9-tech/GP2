@@ -15,6 +15,30 @@ from asl_stereo.contracts import FEATURE_COUNT
 
 PARTITIONS = ("train", "val", "test")
 
+# The project has two dataset layouts, each with its own producer and trainer.
+DATASET_FORMATS = {
+    "compact": "scripts/preprocess_dataset.py, used by train_classifier.py and train_expanded_*.py",
+    "partitioned": "scripts/extract_dataset.py, used by train.py",
+}
+
+
+def check_dataset_format(artifact: h5py.File, expected: str) -> None:
+    """Raise a clear error when an HDF5 file is the other dataset layout.
+
+    Compact files keep ``features`` and ``labels`` at the top level.
+    Partitioned files keep them inside ``train``, ``val`` and ``test`` groups.
+    """
+    if expected not in DATASET_FORMATS:
+        raise ValueError(f"unknown dataset format {expected!r}")
+    is_compact = "features" in artifact and "labels" in artifact
+    is_partitioned = any(partition in artifact for partition in PARTITIONS)
+    found = "compact" if is_compact else "partitioned" if is_partitioned else None
+    if found is not None and found != expected:
+        raise ValueError(
+            f"{artifact.filename} is a {found} dataset ({DATASET_FORMATS[found]}), "
+            f"but a {expected} dataset is needed ({DATASET_FORMATS[expected]})"
+        )
+
 
 def write_dataset_h5(
     output_path: str | Path,
@@ -85,4 +109,4 @@ def write_dataset_h5(
     return output
 
 
-__all__ = ["PARTITIONS", "write_dataset_h5"]
+__all__ = ["DATASET_FORMATS", "PARTITIONS", "check_dataset_format", "write_dataset_h5"]

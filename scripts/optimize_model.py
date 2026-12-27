@@ -256,8 +256,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--input-weights", type=Path, default=PROJECT_ROOT / "weights" / "best_model.pth"
     )
+    # No default: an experiment must never silently replace the deployed model.
     parser.add_argument(
-        "--output-model", type=Path, default=PROJECT_ROOT / "weights" / "optimized_model.pt"
+        "--output-model", type=Path, required=True,
+        help="Where to save the INT8 model, for example artifacts/my_run/optimized_model.pt.",
     )
     parser.add_argument(
         "--class-map", type=Path, default=PROJECT_ROOT / "configs" / "class_map.json"

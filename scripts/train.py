@@ -37,17 +37,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dataset-h5",
         type=Path,
-        default=PROJECT_ROOT / "data" / "processed" / "asl_dataset.h5",
+        default=PROJECT_ROOT / "data" / "processed" / "asl_dataset_partitioned.h5",
+    )
+    # No default: an experiment must never silently replace the deployed files.
+    parser.add_argument(
+        "--output-weights", type=Path, required=True,
+        help="Where to save the checkpoint, for example artifacts/my_run/best_model.pth.",
     )
     parser.add_argument(
-        "--output-weights",
-        type=Path,
-        default=PROJECT_ROOT / "weights" / "best_model.pth",
-    )
-    parser.add_argument(
-        "--class-map-out",
-        type=Path,
-        default=PROJECT_ROOT / "configs" / "class_map.json",
+        "--class-map-out", type=Path, required=True,
+        help="Where to save the class map, for example artifacts/my_run/class_map.json.",
     )
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--epochs", type=int, default=50)

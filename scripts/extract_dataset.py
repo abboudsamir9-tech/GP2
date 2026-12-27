@@ -41,7 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-h5",
         type=Path,
-        default=PROJECT_ROOT / "data" / "processed" / "asl_dataset.h5",
+        default=PROJECT_ROOT / "data" / "processed" / "asl_dataset_partitioned.h5",
     )
     parser.add_argument(
         "--audit-csv-dir",

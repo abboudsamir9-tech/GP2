@@ -14,6 +14,8 @@ from torch.utils.data import Dataset
 
 from asl_stereo.contracts import FEATURE_COUNT
 
+from .artifact_schema import check_dataset_format
+
 
 class HDF5SequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
     """Stream one feature window at a time from a partitioned HDF5 artifact.
@@ -48,6 +50,7 @@ class HDF5SequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         self._handle_pid: int | None = None
 
         with h5py.File(self.h5_path, "r") as artifact:
+            check_dataset_format(artifact, "partitioned")
             feature_path = f"{partition}/features"
             label_path = f"{partition}/labels"
             if feature_path not in artifact or label_path not in artifact:

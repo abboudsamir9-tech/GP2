@@ -26,7 +26,7 @@ if str(SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(SOURCE_ROOT))
 
 from asl_stereo.contracts import FEATURE_COUNT
-from asl_stereo.dataset import LandmarkAugmentor
+from asl_stereo.dataset import LandmarkAugmentor, check_dataset_format
 from asl_stereo.models import SignSequenceClassifier, align_feature_window
 
 WINDOW_SIZE = 45
@@ -156,6 +156,7 @@ def load_feature_artifact(
     if not path.is_file():
         raise FileNotFoundError(f"dataset does not exist: {path}")
     with h5py.File(path, "r") as h5_file:
+        check_dataset_format(h5_file, "compact")
         if "features" not in h5_file or "labels" not in h5_file:
             raise ValueError("dataset must contain root features and labels datasets")
         features = np.asarray(h5_file["features"], dtype=np.float32)

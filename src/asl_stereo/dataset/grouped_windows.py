@@ -16,6 +16,8 @@ from sklearn.model_selection import StratifiedGroupKFold
 
 from asl_stereo.contracts import FEATURE_COUNT
 
+from .artifact_schema import check_dataset_format
+
 LOGGER = logging.getLogger(__name__)
 _COLUMN_ALIASES = {
     "video_id": ("video_id", "video_file", "video_filename", "video_name", "filename", "video"),
@@ -100,6 +102,7 @@ def load_grouped_windows(
 ) -> GroupedWindows:
     """Refuse legacy artifacts with no per-window provenance."""
     with h5py.File(path, "r") as artifact:
+        check_dataset_format(artifact, "compact")
         required = {"features", "labels", "video_ids"}
         if not required.issubset(artifact):
             missing = sorted(required - set(artifact))

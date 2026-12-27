@@ -1,5 +1,6 @@
 """Compare stored held-out features and fresh video extraction, without training."""
 
+import argparse
 import json
 import sys
 from collections import defaultdict
@@ -18,20 +19,66 @@ from asl_stereo.models.feature_alignment import align_feature_window
 from asl_stereo.preprocessing import prepare_feature_windows, recover_tracked_segment_windows
 from scripts.preprocess_dataset import extract_landmark_trajectory
 
+RUN_FILES = ("class_map.json", "evaluation_metrics.json", "best_model.pth", "dataset.h5")
+DATASET_KEYS = ("video_ids", "labels", "features")
 
-def main():
-    torch.set_num_threads(1)
-    run = ROOT / "artifacts" / "expanded_24"
-    cmap = load_class_map(run / "class_map.json")
-    report = json.loads((run / "evaluation_metrics.json").read_text(encoding="utf-8"))
-    heldout = set(map(str, report["split_summary"]["test"]["video_ids"]))
-    engine = InferenceEngine(
-        SignSequenceClassifier(len(cmap), align_features=True),
-        cmap,
-        checkpoint_path=run / "best_model.pth",
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--run-dir", type=Path, required=True,
+        help="Experiment folder holding " + ", ".join(RUN_FILES)
+        + " (for example artifacts/expanded_31).",
     )
-    wanted = {"NO", "BYE", "HELLO", "PAY"}
-    paths = {p.stem.partition("-")[0]: p for p in (ROOT / "data" / "raw" / "videos").glob("*.mp4")}
+    parser.add_argument("--videos-dir", type=Path, default=ROOT / "data" / "raw" / "videos")
+    parser.add_argument(
+        "--signs", nargs="+", default=["NO", "BYE", "HELLO", "PAY"],
+        help="Signs to compare (default: NO BYE HELLO PAY).",
+    )
+    return parser
+
+
+def check_inputs(run: Path, cmap: dict[int, str], signs: set[str]) -> None:
+    """Stop with a clear message when the dataset and class map do not belong together."""
+    unknown = sorted(signs - set(cmap.values()))
+    if unknown:
+        raise ValueError(f"Signs not in {run / 'class_map.json'}: {', '.join(unknown)}")
+    with h5py.File(run / "dataset.h5", "r") as h:
+        missing = [key for key in DATASET_KEYS if key not in h]
+        if missing:
+            raise ValueError(
+                f"{run / 'dataset.h5'} is not a compact dataset: missing {', '.join(missing)}"
+            )
+        labels = set(map(int, np.unique(h["labels"][:])))
+    if not labels <= set(cmap):
+        raise ValueError(
+            f"{run / 'dataset.h5'} has labels that are not in {run / 'class_map.json'}"
+        )
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    torch.set_num_threads(1)
+    run = args.run_dir
+    missing = [str(run / name) for name in RUN_FILES if not (run / name).is_file()]
+    if missing:
+        print("Missing experiment files:\n  " + "\n  ".join(missing), file=sys.stderr)
+        return 1
+    wanted = set(args.signs)
+    try:
+        cmap = load_class_map(run / "class_map.json")
+        check_inputs(run, cmap, wanted)
+        report = json.loads((run / "evaluation_metrics.json").read_text(encoding="utf-8"))
+        heldout = set(map(str, report["split_summary"]["test"]["video_ids"]))
+        engine = InferenceEngine(
+            SignSequenceClassifier(len(cmap), align_features=True),
+            cmap,
+            checkpoint_path=run / "best_model.pth",
+        )
+    except (OSError, RuntimeError, ValueError, KeyError) as error:
+        print(f"Cannot start: {error}", file=sys.stderr)
+        return 1
+    paths = {p.stem.partition("-")[0]: p for p in args.videos_dir.glob("*.mp4")}
 
     def top(windows):
         if not len(windows):
@@ -81,7 +128,8 @@ def main():
             except (ValueError, RuntimeError, OSError) as e:
                 print("Extraction failed:", e, flush=True)
         print(f"\nCompared {len(groups)} held-out videos. No files modified.", flush=True)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

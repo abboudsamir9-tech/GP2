@@ -1,6 +1,6 @@
 """Offline ASL Citizen extraction and signer-independent artifacts."""
 
-from .artifact_schema import PARTITIONS, write_dataset_h5
+from .artifact_schema import PARTITIONS, check_dataset_format, write_dataset_h5
 from .asl_citizen_reader import REQUIRED_COLUMNS, ASLCitizenReader
 from .augmentation import LandmarkAugmentor
 from .batch_extractor import BatchFeatureExtractor, ExtractedVideo
@@ -30,6 +30,7 @@ __all__ = [
     "read_signer_metadata",
     "split_grouped_windows",
     "PARTITIONS",
+    "check_dataset_format",
     "REQUIRED_COLUMNS",
     "SignerPartitions",
     "partition_by_signer",

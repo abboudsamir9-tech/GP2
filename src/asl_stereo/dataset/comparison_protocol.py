@@ -14,6 +14,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 
+from .artifact_schema import check_dataset_format
 from .grouped_windows import normalize_video_id, read_signer_metadata
 
 
@@ -37,6 +38,7 @@ def freeze_existing_partitions(
     metadata = read_signer_metadata(metadata_csv)
     signer_map = dict(zip(metadata.video_id, metadata.signer_id, strict=True))
     with h5py.File(dataset_path, "r") as artifact:
+        check_dataset_format(artifact, "compact")
         videos = np.asarray([normalize_video_id(v) for v in _strings(artifact["video_ids"][:])])
         stored_signers = _strings(artifact["signer_ids"][:])
         if artifact["features"].shape != (len(videos), 45, 138):

@@ -290,7 +290,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--class-map-out",
         type=Path,
-        default=PROJECT_ROOT / "configs" / "class_map.json",
+        default=None,
+        help="Default: class_map.json next to --output-h5, so the deployed "
+        "configs/class_map.json is never replaced by accident.",
     )
     parser.add_argument("--metadata-csv", type=Path, default=None)
     return parser
@@ -298,7 +300,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = build_parser().parse_args()
-    preprocess_dataset(args.videos_dir, args.output_h5, args.class_map_out,
+    class_map_out = args.class_map_out or args.output_h5.with_name("class_map.json")
+    preprocess_dataset(args.videos_dir, args.output_h5, class_map_out,
                        metadata_csv=args.metadata_csv)
     return 0
 
