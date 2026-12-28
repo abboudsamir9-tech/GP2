@@ -40,9 +40,9 @@ def test_dashboard_viewports_are_labels(app):
 
 
 def test_dashboard_viewports_fit_frames_and_preserve_overlay(app, monkeypatch):
-    worker = PipelineWorker(RuntimeSettings())
+    worker = PipelineWorker(RuntimeSettings(stereo_enabled=True))
     monkeypatch.setattr(worker, "start", lambda: None)
-    window = MainWindow(worker_factory=lambda settings: worker)
+    window = MainWindow(RuntimeSettings(stereo_enabled=True), worker_factory=lambda settings: worker)
     window.start_pipeline()
     front = np.full((100, 200, 3), 60, dtype=np.uint8)
     side = np.full_like(front, 120)
@@ -87,6 +87,25 @@ def test_gui_defaults_to_diagnostic_confidence_floor(app) -> None:
     assert dialog.confidence_slider.minimum() <= 35
     worker.update_confidence_threshold(0.40)
     assert worker._confidence_threshold == pytest.approx(0.40)
+
+
+@pytest.mark.parametrize("dual, expected", [(False, [7]), (True, [7, 0, 1, 2])])
+def test_camera_discovery_respects_display_mode(app, monkeypatch, dual, expected):
+    worker = PipelineWorker(RuntimeSettings(front_camera_index=7, stereo_enabled=dual))
+    attempted = []
+
+    def unavailable(index, role):
+        assert role == "front"
+        attempted.append(index)
+        raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(worker, "_load_default_engine", lambda: None)
+    monkeypatch.setattr(worker, "_open_camera", unavailable)
+    errors = []
+    worker.error_occurred.connect(errors.append)
+    worker.run()
+    assert attempted == expected
+    assert len(errors) == 1 and "No working front camera" in errors[0]
 
 
 def test_front_camera_discovery_accepts_camera_one_after_zero_fails(app) -> None:
@@ -137,9 +156,9 @@ def test_front_camera_discovery_accepts_camera_one_after_zero_fails(app) -> None
 
 @pytest.mark.parametrize(
     ("stereo_enabled", "calibrated"),
-    [(True, False), (False, True)],
+    [(True, False), (False, True), (True, True)],
 )
-def test_single_camera_mode_skips_side_camera(
+def test_display_mode_opens_side_independent_of_calibration(
     app, monkeypatch, caplog, stereo_enabled: bool, calibrated: bool
 ) -> None:
     opened: list[str] = []
@@ -182,8 +201,8 @@ def test_single_camera_mode_skips_side_camera(
 
     worker.run()
 
-    assert opened == ["front"]
-    assert ("Stereo calibration unavailable" in caplog.text) is not calibrated
+    assert opened == (["front", "side"] if stereo_enabled else ["front"])
+    assert ("Stereo calibration unavailable" in caplog.text) == (stereo_enabled and not calibrated)
 
 
 def test_one_handed_live_window_emits_finite_tensor(app) -> None:
@@ -504,3 +523,24 @@ def test_finished_sign_runs_through_the_real_model(app) -> None:
     assert len(results) == 3
     assert all(sum(result.probabilities) == pytest.approx(1.0, abs=1e-5) for result in results)
     assert worker._last_inference_latency_ms > 0
+
+
+def test_fallback_viewport_fits_entire_image_on_panel_surface(app):
+    window = MainWindow(RuntimeSettings(stereo_enabled=True))
+    try:
+        frame = np.full((100, 200, 3), 120, dtype=np.uint8)
+        frame[:, 0:2] = (0, 215, 255)
+        frame[:, -2:] = (255, 0, 0)
+        window._update_telemetry({"single_camera": True, "fallback_reason": "Side stopped"})
+        view = window.front_view
+        view.set_frame(frame)
+        view.setFixedSize(1000, 400)
+        result = QImage(1000, 400, QImage.Format_RGB32)
+        view.render(result)
+        assert result.pixelColor(0, 200).name() == "#19232a"
+        assert result.pixelColor(99, 200).name() == "#19232a"
+        assert result.pixelColor(100, 200).name() == "#ffd700"
+        assert result.pixelColor(899, 200).name() == "#0000ff"
+        assert result.pixelColor(900, 200).name() == "#19232a"
+    finally:
+        window.close()

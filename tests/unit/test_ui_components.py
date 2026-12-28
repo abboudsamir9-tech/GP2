@@ -92,9 +92,9 @@ def test_settings_threshold_slider_updates_configuration(qt_application) -> None
     qt_application.processEvents()
 
     assert settings.confidence_threshold == pytest.approx(0.78)
-    assert dialog.confidence_value.text() == "0.78"
+    assert dialog.confidence_value.text() == "78%"
 
-    dialog.stereo_checkbox.setChecked(True)
+    dialog.camera_mode.setCurrentIndex(1)
     assert settings.stereo_enabled is True
 
 

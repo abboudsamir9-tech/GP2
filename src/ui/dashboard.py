@@ -15,7 +15,8 @@ import numpy as np
 from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QCloseEvent
 from PyQt5.QtWidgets import (
-    QCheckBox,
+    QBoxLayout,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
@@ -25,7 +26,8 @@ from PyQt5.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QProgressBar,
-    QPushButton,
+    QShortcut,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QVBoxLayout,
@@ -49,6 +51,7 @@ from asl_stereo.translation.confidence_filter import ConfidenceFilter
 
 from .qt_messages import map_telemetry, prediction_text
 from .text_ticker import TranslationTicker
+from .theme import ACTIVE, DANGER, MUTED, THEME, WARNING, button, icon, label
 from .video_widget import VideoWidget
 
 LOGGER = logging.getLogger(__name__)
@@ -59,6 +62,7 @@ CAMERA_FPS = 60.0
 CAMERA_TIMEOUT_S = 5.0
 SYNC_STALE_MS = 500
 PAIR_FALLBACK_S = 3.0
+PREVIEW_STALE_S = 1.0
 GUI_MIN_CONFIDENCE = 0.35
 DISPLAY_INTERVAL_S = 1.0 / 60.0
 SHUTDOWN_TIMEOUT_S = 6.0
@@ -73,7 +77,7 @@ class RuntimeSettings:
     front_camera_index: int = 0
     side_camera_index: int = 1
     confidence_threshold: float = 0.40
-    stereo_enabled: bool = False
+    stereo_enabled: bool = False  # Dual-camera display requested; fusion requires calibration.
 
 
 class PipelineWorker(QThread):
@@ -108,6 +112,7 @@ class PipelineWorker(QThread):
         self._pending_vision: threading.Thread | None = None
         self._front_camera: CameraWorker | None = None
         self._side_camera: CameraWorker | None = None
+        self._side_preview_stale = False
         # Retain handles even while start() is negotiating a device, or after
         # a failed stop, until cleanup actually succeeds.
         self._owned_cameras: list[CameraWorker] = []
@@ -244,18 +249,22 @@ class PipelineWorker(QThread):
             return
         raise RuntimeError("No usable model artifact. " + "; ".join(failures))
 
-    def _single_camera(self, reason: str) -> None:
+    def _single_camera(self, reason: str, *, keep_preview: bool = False) -> None:
         self._fallback_reason = reason
         with self._resource_lock:
-            self._side_camera = None
+            if not keep_preview:
+                self._side_camera = None
         if self.settings.stereo_enabled:
             LOGGER.warning("Single-camera fallback: %s", reason)
-        self.telemetry_ready.emit({"single_camera": True, "fallback_reason": reason,
-                                   "confidence": self._last_confirmed_confidence})
+        self.telemetry_ready.emit({
+            "single_camera": True, "side_preview_available": keep_preview,
+            "fallback_reason": reason, "confidence": self._last_confirmed_confidence,
+        })
 
     def _open_side_camera(
         self, front_index: int, front: TimestampedFrame
     ) -> tuple[CameraWorker | None, TimestampedFrame | None]:
+        """Open a dual preview independently of the calibrated recognition path."""
         side_index = self.settings.side_camera_index
         if not self.settings.stereo_enabled:
             self._single_camera("Stereo disabled")
@@ -263,33 +272,33 @@ class PipelineWorker(QThread):
         if side_index == front_index:
             self._single_camera(f"Both views use camera {front_index}. Select different cameras.")
             return None, None
+        try:
+            camera, frame = self._open_camera(side_index, "side")
+        except Exception as error:
+            self._single_camera(f"Side camera {side_index} unavailable: {error}")
+            return None, None
+        with self._resource_lock:
+            self._side_camera = camera
+
         size = front.frame_buffer.shape[1::-1]
-        if self.calibration is None:
+        reason = ""
+        if frame.frame_buffer.shape[1::-1] != size:
+            reason = f"Side camera {side_index} resolution differs from front camera"
+        elif self.calibration is None:
             try:
                 self.calibration = StereoCalibration.for_camera_pair(
                     PROJECT_ROOT / "configs" / "calibration_params.json",
                     (front_index, side_index), size,
                 )
             except FileNotFoundError:
-                self._single_camera("Stereo calibration unavailable: calibration_params.json missing")
-                return None, None
+                reason = "Stereo calibration unavailable: calibration_params.json missing"
             except (OSError, ValueError, TypeError, OverflowError, np.linalg.LinAlgError) as error:
-                self._single_camera(f"Invalid stereo calibration: {error}")
-                return None, None
-        if not self.calibration.available:
-            self._single_camera("Stereo calibration unavailable")
+                reason = f"Invalid stereo calibration: {error}"
+        if not reason and not self.calibration.available:
+            reason = "Stereo calibration unavailable"
+        if reason:
+            self._single_camera(reason, keep_preview=True)
             return None, None
-        try:
-            camera, frame = self._open_camera(side_index, "side")
-        except Exception as error:
-            self._single_camera(f"Side camera {side_index} unavailable: {error}")
-            return None, None
-        if frame.frame_buffer.shape[1::-1] != size:
-            self._single_camera(f"Side camera {side_index} resolution differs from front camera")
-            camera.request_stop()
-            return None, None
-        with self._resource_lock:
-            self._side_camera = camera
         return camera, frame
 
     def run(self) -> None:
@@ -298,7 +307,9 @@ class PipelineWorker(QThread):
         vision_thread: threading.Thread | None = None
         try:
             self._load_default_engine()
-            candidates = list(dict.fromkeys((self.settings.front_camera_index, *CAMERA_INDICES)))
+            candidates = [self.settings.front_camera_index]
+            if self.settings.stereo_enabled:
+                candidates = list(dict.fromkeys((*candidates, *CAMERA_INDICES)))
             camera_failures: list[str] = []
             first_front = None
             selected_front = None
@@ -433,6 +444,10 @@ class PipelineWorker(QThread):
                     synchronizer.purge()
                     segmenter.reset()
                 if side_camera is None:
+                    with self._resource_lock:
+                        preview_camera = self._side_camera
+                    if preview_camera is not None and not preview_camera.is_running:
+                        self._single_camera(f"Side camera {self.settings.side_camera_index} stopped")
                     front_frame = first_front or front_camera.get_frame(timeout=0.01)
                     first_front = None
                     if front_frame is None:
@@ -493,8 +508,10 @@ class PipelineWorker(QThread):
                             if now - last_side_time >= PAIR_FALLBACK_S
                             else f"No synchronized pairs for {PAIR_FALLBACK_S:g} seconds"
                         )
-                        self._single_camera(reason)
-                        side_camera.request_stop()
+                        keep_preview = now - last_side_time < PAIR_FALLBACK_S
+                        self._single_camera(reason, keep_preview=keep_preview)
+                        if not keep_preview:
+                            side_camera.request_stop()
                         side_camera = None
                         if side_extractor is not None:
                             side_extractor.close()
@@ -520,36 +537,48 @@ class PipelineWorker(QThread):
                     extractor.close()
 
     def _display_loop(self, front_camera: CameraWorker) -> None:
-        import cv2
-
         next_display_at = time.perf_counter()
-        last_front_index = -1
-        last_side_index = -1
+        last_front_index = last_side_index = -1
+        last_front_at = last_side_at = time.monotonic()
+        last_published = None
+        empty = np.empty((0, 0, 3), dtype=np.uint8)
         while not self._stop_event.is_set() and not self.isInterruptionRequested():
             now = time.perf_counter()
             if now < next_display_at and self._stop_event.wait(next_display_at - now):
                 break
             next_display_at = max(next_display_at + DISPLAY_INTERVAL_S, time.perf_counter())
+            now = time.monotonic()
             front = front_camera.peek_latest_frame()
-            if front is None:
-                continue
             with self._resource_lock:
                 side_camera = self._side_camera
             side = side_camera.peek_latest_frame() if side_camera is not None else None
-            side_index = side.frame_index if side is not None else -1
-            if front.frame_index == last_front_index and side_index == last_side_index:
+            if front is not None and front.frame_index != last_front_index:
+                last_front_index = front.frame_index
+                last_front_at = now
+            if side is not None and side.frame_index != last_side_index:
+                last_side_index = side.frame_index
+                last_side_at = now
+            # A cached frame is not a live preview once capture stops or stalls.
+            if (not getattr(front_camera, "is_running", True)
+                    or now - last_front_at >= PREVIEW_STALE_S):
+                front = None
+            # A driver can keep running after its last successful read.
+            # Propagate that loss to the preview-only layout until frames resume.
+            stale = now - last_side_at >= PREVIEW_STALE_S
+            with self._resource_lock:
+                self._side_preview_stale = stale
+            if side_camera is None or not side_camera.is_running or stale:
+                side = None
+            indexes = (front.frame_index if front is not None else -1,
+                       side.frame_index if side is not None else -1)
+            if indexes == last_published:
                 continue
-            last_front_index, last_side_index = front.frame_index, side_index
+            last_published = indexes
             with self._overlay_lock:
                 front_results = self._front_overlay_results
                 side_results = self._side_overlay_results
-            front_view = _preview_overlay(front.frame_buffer, front_results)
-            if side is None:
-                side_view = np.zeros_like(front_view)
-                cv2.putText(side_view, "[SINGLE-CAMERA FALLBACK]", (16, 180),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 215, 255), 2, cv2.LINE_AA)
-            else:
-                side_view = _preview_overlay(side.frame_buffer, side_results)
+            front_view = empty if front is None else _preview_overlay(front.frame_buffer, front_results)
+            side_view = empty if side is None else _preview_overlay(side.frame_buffer, side_results)
             self._publish_frames(front_view, side_view)
 
     def _process_pair(
@@ -636,6 +665,11 @@ class PipelineWorker(QThread):
             timestamp_ns=frame.timestamp_ns,
         )
         fps = self._record_extraction()
+        with self._resource_lock:
+            side_preview = self._side_camera
+            stale = self._side_preview_stale and side_preview is not None
+        reason = (f"Side camera {self.settings.side_camera_index} stopped delivering frames"
+                  if stale else self._fallback_reason)
         self._publish_telemetry(
             {
                 "fps": fps,
@@ -643,7 +677,8 @@ class PipelineWorker(QThread):
                 "watchdog_drop_rate": 0.0,
                 "fusion_status": "[SINGLE-CAMERA FALLBACK]",
                 "single_camera": True,
-                "fallback_reason": self._fallback_reason,
+                "side_preview_available": bool(side_preview and side_preview.is_running and not stale),
+                "fallback_reason": reason,
                 "mediapipe_tracking": bool(landmarks.hand_presence.any()),
                 "confidence": confidence,
                 "gesture_state": segmenter.state.value,
@@ -779,19 +814,46 @@ class SettingsDialog(QDialog):
         self.side_camera_spin = QSpinBox(self)
         self.side_camera_spin.setRange(0, 32)
         self.side_camera_spin.setValue(int(_config_get(configuration, "side_camera_index")))
-        self.stereo_checkbox = QCheckBox("Enable calibrated dual-camera mode", self)
-        self.stereo_checkbox.setChecked(bool(_config_get(configuration, "stereo_enabled")))
+        self.camera_mode = QComboBox(self)
+        self.camera_mode.addItems(["Single Camera", "Dual Cameras"])
+        self.camera_mode.setCurrentIndex(int(bool(_config_get(configuration, "stereo_enabled"))))
+        self.camera_mode.setAccessibleName("Camera Display Mode")
         self.confidence_slider = QSlider(Qt.Horizontal, self)
         self.confidence_slider.setRange(35, 100)
         self.confidence_slider.setValue(
             round(float(_config_get(configuration, "confidence_threshold")) * 100)
         )
-        self.confidence_value = QLabel(self)
+        self.confidence_value = QSpinBox(self)
+        self.confidence_value.setRange(self.confidence_slider.minimum(), self.confidence_slider.maximum())
+        self.confidence_value.setSuffix("%")
+        self.confidence_value.setValue(self.confidence_slider.value())
+        self.confidence_value.setAccessibleName("Confidence threshold percentage")
+        self.confidence_value.setKeyboardTracking(False)
+        self.confidence_value.setMinimumWidth(88)
 
         form = QFormLayout(self)
-        form.addRow("Front camera", self.front_camera_spin)
-        form.addRow("45° side camera", self.side_camera_spin)
-        form.addRow("Stereo fusion", self.stereo_checkbox)
+        self.setStyleSheet(THEME)
+        form.setContentsMargins(24, 20, 24, 20)
+        form.setSpacing(16)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        form.addRow(label("Camera settings", "heading"))
+        form.addRow("&Front camera index", self.front_camera_spin)
+        form.addRow("Camera Display Mode", self.camera_mode)
+        form.addRow("&Side camera index (45°)", self.side_camera_spin)
+        self.side_camera_spin.setEnabled(self.camera_mode.currentIndex() == 1)
+        self.camera_mode.currentIndexChanged.connect(
+            lambda index: self.side_camera_spin.setEnabled(index == 1)
+        )
+        self.setTabOrder(self.front_camera_spin, self.camera_mode)
+        self.setTabOrder(self.camera_mode, self.side_camera_spin)
+        self.setTabOrder(self.side_camera_spin, self.confidence_slider)
+        self.confidence_slider.setAccessibleName("Confidence threshold")
+        self.setTabOrder(self.confidence_slider, self.confidence_value)
+        help_text = label("Dual previews work without calibration. Stereo fusion requires calibration.")
+        help_text.setWordWrap(True)
+        form.addRow(help_text)
+        form.addRow(label("Camera changes restart capture when running."))
+        form.addRow(label("Recognition", "heading"))
         threshold_row = QHBoxLayout()
         threshold_row.addWidget(self.confidence_slider)
         threshold_row.addWidget(self.confidence_value)
@@ -799,12 +861,18 @@ class SettingsDialog(QDialog):
         buttons = QDialogButtonBox(
             QDialogButtonBox.Ok | QDialogButtonBox.Cancel, parent=self
         )
+        buttons.button(QDialogButtonBox.Ok).setObjectName("primary")
+        buttons.button(QDialogButtonBox.Ok).setText("Apply")
+        for control in buttons.buttons():
+            control.setMinimumHeight(44)
         form.addRow(buttons)
 
         self.front_camera_spin.valueChanged.connect(self._update_configuration)
         self.side_camera_spin.valueChanged.connect(self._update_configuration)
+        self.confidence_slider.valueChanged.connect(self.confidence_value.setValue)
+        self.confidence_value.valueChanged.connect(self.confidence_slider.setValue)
         self.confidence_slider.valueChanged.connect(self._update_configuration)
-        self.stereo_checkbox.toggled.connect(self._update_configuration)
+        self.camera_mode.currentIndexChanged.connect(self._update_configuration)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         self._update_configuration()
@@ -812,11 +880,10 @@ class SettingsDialog(QDialog):
     @pyqtSlot()
     def _update_configuration(self) -> None:
         threshold = self.confidence_slider.value() / 100.0
-        self.confidence_value.setText(f"{threshold:.2f}")
         _config_set(self.configuration, "front_camera_index", self.front_camera_spin.value())
         _config_set(self.configuration, "side_camera_index", self.side_camera_spin.value())
         _config_set(self.configuration, "confidence_threshold", threshold)
-        _config_set(self.configuration, "stereo_enabled", self.stereo_checkbox.isChecked())
+        _config_set(self.configuration, "stereo_enabled", self.camera_mode.currentIndex() == 1)
 
     def reject(self) -> None:
         for key, value in self._original_values.items():
@@ -850,109 +917,199 @@ class MainWindow(QMainWindow):
         self._sync_timer.setSingleShot(True)
         self._sync_timer.setTimerType(Qt.PreciseTimer)
         self._sync_timer.timeout.connect(self._sync_expired)
-        self.setWindowTitle("Live ASL Stereo Translator")
-        self.resize(1500, 850)
-        self._build_ui()
-        self._apply_theme()
+        self.setWindowTitle("GP2ASL — Real-Time ASL Translator")
+        area = self.screen().availableGeometry()
+        self.resize(min(1280, area.width() - 40), min(820, area.height() - 72))
+        self._build_ui(compact=area.height() < 600)
+        self.setStyleSheet(THEME)
 
-    def _build_ui(self) -> None:
+    def _build_ui(self, *, compact: bool) -> None:
         central = QWidget(self)
+        self.setCentralWidget(central)
         root = QVBoxLayout(central)
-        top = QHBoxLayout()
-        self.front_view = _video_panel("Front Camera")
-        self.side_view = _video_panel("45° Side Camera")
-        top.addWidget(self.front_view, 4)
-        top.addWidget(self.side_view, 4)
+        inset = 4 if compact else 8
+        root.setContentsMargins(inset, inset, inset, inset)
+        root.setSpacing(6)
 
-        status_panel = QFrame(self)
-        status_panel.setObjectName("statusPanel")
-        status_layout = QVBoxLayout(status_panel)
-        status_layout.addWidget(QLabel("SYSTEM STATUS"))
-        self.sync_badge = _status_badge("Camera Sync", "Idle")
+        header = QHBoxLayout()
+        header.setSpacing(6)
+        _heading(header, "mark", "ASL Translator", 26)
+        self.session_dot = QLabel()
+        self.session_dot.setFixedSize(9, 9)
+        header.addWidget(self.session_dot)
+        self.session_label = label("Stopped", "metric")
+        header.addWidget(self.session_label)
+        header.addStretch()
+        self.start_button = button("Start", "start", "primary")
+        self.stop_button = button("Stop", "stop", "stop")
+        self.settings_button = button("Settings", "settings")
+        self.presentation_button = button("Presentation Mode", "present")
+        self.presentation_button.setCheckable(True)
+        self.presentation_button.setToolTip("Toggle full screen (F11). Press Esc to exit.")
+        self.presentation_button.toggled.connect(self._set_presentation)
+        shortcut = QShortcut(Qt.Key_F11, self, self.presentation_button.toggle)
+        shortcut.setAutoRepeat(False)
+        self.exit_shortcut = QShortcut(Qt.Key_Escape, self, self.presentation_button.click)
+        self.exit_shortcut.setEnabled(False)
+        self.stop_button.setEnabled(False)
+        for control in (self.start_button, self.stop_button, self.settings_button,
+                        self.presentation_button):
+            control.setMinimumHeight(36)
+            header.addWidget(control)
+        root.addLayout(header)
+
+        cameras = QHBoxLayout()
+        cameras.setSpacing(6)
+        self.front_view = VideoWidget("Front Camera")
+        self.side_view = VideoWidget("Side Camera")
+        self.front_status = label("Stopped")
+        self.side_status = label("Stopped")
         self.fallback_label = QLabel()
         self.fallback_label.setTextFormat(Qt.PlainText)
         self.fallback_label.setWordWrap(True)
+        self.fallback_label.setAlignment(Qt.AlignCenter)
         self.fallback_label.hide()
-        self.tracking_badge = _status_badge("MediaPipe", "Idle")
-        self.fusion_badge = _status_badge("Stereo Fusion", "Idle")
-        self.capture_badge = _status_badge("Sign Capture", "Idle")
-        self.fps_label = QLabel("0.0 FPS")
-        for widget in (
-            self.sync_badge,
-            self.fallback_label,
-            self.tracking_badge,
-            self.fusion_badge,
-            self.capture_badge,
-            self.fps_label,
-        ):
-            status_layout.addWidget(widget)
-        status_layout.addWidget(QLabel("Prediction confidence"))
-        self.confidence_bar = QProgressBar(self)
-        self.confidence_bar.setRange(0, 100)
-        self.confidence_bar.setValue(0)
-        status_layout.addWidget(self.confidence_bar)
-        self.prediction_detail = QLabel("Waiting for inference")
-        self.prediction_detail.setWordWrap(True)
-        status_layout.addWidget(self.prediction_detail)
-        status_layout.addStretch(1)
-        top.addWidget(status_panel, 2)
-        root.addLayout(top, 7)
+        self._fallback_row = QWidget()
+        self._fallback_row_layout = QHBoxLayout(self._fallback_row)
+        self._fallback_row_layout.setContentsMargins(0, 0, 0, 0)
+        self._fallback_row_layout.addWidget(self.fallback_label)
+        self._fallback_row.hide()
+        self._fallback_in_header = False
+        root.addWidget(self._fallback_row)
+        for view, status in ((self.front_view, self.front_status),
+                             (self.side_view, self.side_status)):
+            panel = _panel()
+            layout = QVBoxLayout(panel)
+            layout.setContentsMargins(3, 3, 3, 3)
+            layout.setSpacing(3)
+            title = QHBoxLayout()
+            title.setContentsMargins(5, 0, 5, 0)
+            title.setSpacing(5)
+            _heading(title, "camera", view.title, 18)
+            title.addStretch()
+            if view is self.side_view:
+                self.side_panel = panel
+            else:
+                self._front_header = title
+            title.addWidget(status)
+            layout.addLayout(title)
+            layout.addWidget(view, 1)
+            cameras.addWidget(panel, 1)
+        root.addLayout(cameras, 1)
 
-        bottom = QFrame(self)
-        bottom.setObjectName("bottomPanel")
-        bottom_layout = QVBoxLayout(bottom)
-        self.ticker = TranslationTicker(bottom)
-        bottom_layout.addWidget(self.ticker)
-        controls = QHBoxLayout()
-        self.start_button = QPushButton("Start")
-        self.stop_button = QPushButton("Stop")
-        self.clear_button = QPushButton("Clear Text")
-        self.settings_button = QPushButton("Settings")
-        self.stop_button.setEnabled(False)
-        for button in (
-            self.start_button,
-            self.stop_button,
-            self.clear_button,
-            self.settings_button,
+        metrics = _panel()
+        self.metrics = metrics
+        metrics.setObjectName("metricsPanel")
+        metrics.setMinimumHeight(36)
+        # Let the window shrink past the inline layout's minimum width so
+        # resizeEvent can switch the metrics to their compact arrangement.
+        metrics.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        metrics.setMinimumWidth(570)
+        strip = QHBoxLayout(metrics)
+        strip.setContentsMargins(10, 2, 10, 2)
+        strip.setSpacing(8)
+        self._metric_layouts = []
+        self.fps_label = label("—", "metric")
+        self.tracking_badge = label("Idle", "metric")
+        self.sync_badge = label("Idle", "metric")
+        self.fusion_badge = label("Idle", "metric")
+        self.confidence_label = label("—", "metric")
+        self.confidence_bar = QProgressBar()
+        self.confidence_bar.setTextVisible(False)
+        self.confidence_bar.setMaximumWidth(72)
+        self.confidence_bar.setValue(0)
+        self.confidence_bar.setAccessibleName("Prediction confidence")
+        for title, value in (
+            ("Display FPS", self.fps_label),
+            ("Tracking", self.tracking_badge),
+            ("Camera sync", self.sync_badge),
+            ("Stereo fusion", self.fusion_badge),
+            ("Confidence", self.confidence_label),
         ):
-            controls.addWidget(button)
-        bottom_layout.addLayout(controls)
-        root.addWidget(bottom, 3)
-        self.setCentralWidget(central)
+            if strip.count():
+                divider = QFrame()
+                divider.setObjectName("divider")
+                divider.setFixedWidth(1)
+                strip.addWidget(divider)
+            group = QBoxLayout(QBoxLayout.TopToBottom)
+            group.setSpacing(0)
+            caption = label(title)
+            caption.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+            value.setObjectName("statusValue")
+            value.setAccessibleName(title)
+            group.addWidget(caption)
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            row.addWidget(value)
+            if value is self.confidence_label:
+                value.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+                row.addWidget(self.confidence_bar, 1)
+            row.addStretch()
+            group.addLayout(row, 1)
+            self._metric_layouts.append(group)
+            strip.addLayout(group, 1)
+        root.addWidget(metrics)
+
+        output = _panel()
+        layout = QVBoxLayout(output)
+        layout.setContentsMargins(8, 4, 8, 4)
+        layout.setSpacing(3)
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        _heading(row, "translation", "Translation", 18)
+        self.capture_badge = label("Idle")
+        row.addWidget(self.capture_badge)
+        row.addStretch()
+        self.clear_button = button("Clear Text", "clear")
+        self.clear_button.setMinimumHeight(34)
+        row.addWidget(self.clear_button)
+        layout.addLayout(row)
+        self.ticker = TranslationTicker(output)
+        layout.addWidget(self.ticker, 1)
+        self.prediction_detail = label("", "detail")
+        self.prediction_detail.setTextFormat(Qt.PlainText)
+        self.prediction_detail.setWordWrap(True)
+        layout.addWidget(self.prediction_detail)
+        output.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        root.addWidget(output)
+        self._reset_session("Idle")
 
         self.start_button.clicked.connect(self.start_pipeline)
         self.stop_button.clicked.connect(self.stop_pipeline)
         self.clear_button.clicked.connect(self.ticker.clear)
         self.settings_button.clicked.connect(self.open_settings)
 
-    def _apply_theme(self) -> None:
-        self.setStyleSheet(
-            """
-            QMainWindow, QWidget { background: #121212; color: #F5F5F5; }
-            QFrame#statusPanel, QFrame#bottomPanel {
-                background: #1B1B1B; border: 1px solid #454545; border-radius: 8px;
-            }
-            QWidget#videoViewport {
-                background: #080808; border: 2px solid #5B5B5B; border-radius: 6px;
-            }
-            QLabel#statusBadge {
-                background: #2A2A2A; border: 1px solid #666; border-radius: 5px;
-                padding: 9px;
-            }
-            QTextEdit#translationText {
-                background: #080808; color: #FFFFFF; border: 2px solid #5B5B5B;
-                border-radius: 6px; padding: 12px;
-            }
-            QPushButton {
-                background: #292929; border: 1px solid #777; border-radius: 5px;
-                padding: 9px 18px; font-weight: 600;
-            }
-            QPushButton:hover { background: #383838; }
-            QPushButton:disabled { color: #777; border-color: #444; }
-            QProgressBar { border: 1px solid #777; border-radius: 5px; text-align: center; }
-            QProgressBar::chunk { background: #35C76F; }
-            """
-        )
+    def _set_presentation(self, enabled: bool) -> None:
+        self.exit_shortcut.setEnabled(enabled)
+        self.presentation_button.setText("Exit Presentation" if enabled else "Presentation Mode")
+        self.ticker.set_presentation(enabled)
+        if enabled:
+            self._standard_geometry = self.normalGeometry()
+            self._was_maximized = self.isMaximized()
+            self.showFullScreen()
+        else:
+            self.showNormal()
+            self.setGeometry(self._standard_geometry)
+            if self._was_maximized:
+                self.showMaximized()
+
+    def _session_status(self, text: str, color: str) -> None:
+        self.session_dot.setStyleSheet(f"background: {color}; border-radius: 4px;")
+        _status(self.session_label, text, color)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        # Keep the full labels visible on narrow windows, with inline metrics
+        # on wider displays. The strip remains a single compact row.
+        wide = event.size().width() >= 1100
+        direction = QBoxLayout.LeftToRight if wide else QBoxLayout.TopToBottom
+        for group in getattr(self, "_metric_layouts", ()):
+            group.setDirection(direction)
+            group.setSpacing(6 if wide else 0)
+
+    def _set_confidence(self, percent: int) -> None:
+        self.confidence_bar.setValue(percent)
+        self.confidence_label.setText(f"{percent}%")
 
     @pyqtSlot()
     def start_pipeline(self) -> None:
@@ -961,7 +1118,7 @@ class MainWindow(QMainWindow):
         if self.worker is not None and not self.worker.cleanup_complete:
             return
         self.worker = self._worker_factory(replace(self.settings))
-        self._reset_stereo_status("Waiting")
+        self._reset_session("Waiting")
         self.worker.frames_ready.connect(self._update_frames)
         self.worker.prediction_ready.connect(self._handle_prediction)
         self.worker.telemetry_ready.connect(self._update_telemetry)
@@ -978,7 +1135,7 @@ class MainWindow(QMainWindow):
             return
         if not self._stopping:
             self._stopping = True
-            self._reset_stereo_status("Stopping")
+            self._reset_session("Stopping")
             self._shutdown_timeout_reported = False
             self.start_button.setEnabled(False)
             self.stop_button.setEnabled(False)
@@ -994,6 +1151,7 @@ class MainWindow(QMainWindow):
         if not self._shutdown_timeout_reported:
             self._shutdown_timeout_reported = True
             LOGGER.error(SHUTDOWN_FAILURE)
+        self._session_status("Shutdown failed", DANGER)
         self.prediction_detail.setText(SHUTDOWN_FAILURE)
 
     @pyqtSlot()
@@ -1015,9 +1173,16 @@ class MainWindow(QMainWindow):
         old_front = self.settings.front_camera_index
         old_side = self.settings.side_camera_index
         old_stereo = self.settings.stereo_enabled
-        dialog = SettingsDialog(self.settings, self)
+        pending = replace(self.settings)
+        dialog = SettingsDialog(pending, self)
         if dialog.exec_() != QDialog.Accepted:
             return
+        self.settings.front_camera_index = pending.front_camera_index
+        self.settings.side_camera_index = pending.side_camera_index
+        self.settings.stereo_enabled = pending.stereo_enabled
+        self.settings.confidence_threshold = pending.confidence_threshold
+        if self.start_button.isEnabled():
+            self._reset_session("Idle")
         if not self._stopping and self.worker is not None and self.worker.isRunning():
             cameras_changed = (
                 old_front != self.settings.front_camera_index
@@ -1040,8 +1205,24 @@ class MainWindow(QMainWindow):
             latest = self.worker.consume_latest_frames()
             if latest is not None:
                 front, side = latest
-        _set_viewport_frame(self.front_view, front)
-        _set_viewport_frame(self.side_view, side)
+        if self._stopping:
+            return
+        if front.size:
+            if not self.front_view.has_frame:
+                self._session_status("Running", ACTIVE)
+                _status(self.front_status, "Live", ACTIVE)
+            self.front_view.set_frame(front)
+        else:
+            self.front_view.reset_preview("No live camera signal")
+            _status(self.front_status, "No signal", WARNING)
+        if self.settings.stereo_enabled and side.size and not self._single_view:
+            self.side_panel.show()
+            self.side_view.set_frame(side)
+            if self.side_status.text() == "Unavailable":
+                _status(self.side_status, "Live", ACTIVE)
+        elif self.settings.stereo_enabled and not side.size:
+            self.side_view.reset_preview("No live camera signal")
+            _status(self.side_status, "Unavailable", WARNING)
         now = time.perf_counter()
         self._display_times.append(now)
         if len(self._display_times) > 1:
@@ -1064,7 +1245,7 @@ class MainWindow(QMainWindow):
             flush=True,
         )
         self._last_confidence = confidence
-        self.confidence_bar.setValue(round(confidence * 100))
+        self._set_confidence(round(confidence * 100))
         self.prediction_detail.setText(
             "Last detected: " + prediction_text(gloss, confidence, latency_ms)
         )
@@ -1075,17 +1256,57 @@ class MainWindow(QMainWindow):
             flush=True,
         )
 
-    def _reset_stereo_status(self, status: str) -> None:
+    def _reset_session(self, status: str) -> None:
         self._sync_timer.stop()
         self.fallback_label.clear()
-        self.fallback_label.hide()
-        _set_badge(self.sync_badge, "Camera Sync", status, False)
-        _set_badge(self.fusion_badge, "Stereo Fusion", status, False)
+        self._place_fallback_notice(in_header=False, visible=False)
+        self.fallback_label.setToolTip("")
+        self._single_view = False
+        self.fps_label.setAccessibleDescription("")
+        session = {"Idle": "Stopped", "Waiting": "Starting", "Stopping": "Stopping"}[status]
+        self.side_panel.setVisible(self.settings.stereo_enabled)
+        self._session_status(session, {"Idle": DANGER, "Waiting": "#86c8c5", "Stopping": WARNING}[status])
+        for badge in (self.sync_badge, self.fusion_badge, self.tracking_badge, self.capture_badge):
+            _status(badge, "—" if status == "Stopping" else status)
+        for view, badge in ((self.front_view, self.front_status), (self.side_view, self.side_status)):
+            view.reset_preview("Camera stopped" if status == "Idle" else session + "…")
+            _status(badge, session, DANGER if status == "Idle" else MUTED)
+        if not self.settings.stereo_enabled:
+            self.side_view.reset_preview("Enable stereo in Settings")
+            _status(self.side_status, "Stereo off")
+        self._display_times.clear()
+        self._display_fps = 0.0
+        self.fps_label.setText("—")
+        self.fps_label.setToolTip("")
+        self._last_confidence = 0.0
+        self.confidence_bar.setValue(0)
+        self.confidence_label.setText("—")
+        self.prediction_detail.setText(
+            "Releasing cameras…" if status == "Stopping" else "Make one sign, then lower your hands."
+        )
 
     def _sync_expired(self) -> None:
         # The vision thread may itself be stalled, so expire stale status in Qt.
-        _set_badge(self.sync_badge, "Camera Sync", "Desynced", False)
-        _set_badge(self.fusion_badge, "Stereo Fusion", "Waiting for sync", False)
+        _status(self.sync_badge, "Desynced", WARNING)
+        _status(self.fusion_badge, "Waiting for sync", WARNING)
+        _status(self.side_status, "Out of sync", WARNING)
+
+    def _place_fallback_notice(self, *, in_header: bool, visible: bool) -> None:
+        # Reuse the camera heading during one-camera fallback to save a row
+        # of vertical space. Dual-camera warnings stay above both previews.
+        if in_header != self._fallback_in_header:
+            self.fallback_label.hide()
+            self.fallback_label.setWordWrap(not in_header)
+            if in_header:
+                self._fallback_row_layout.removeWidget(self.fallback_label)
+                self._front_header.insertWidget(self._front_header.count() - 1, self.fallback_label)
+            else:
+                self._front_header.removeWidget(self.fallback_label)
+                self._fallback_row_layout.addWidget(self.fallback_label)
+            self._fallback_in_header = in_header
+        self._fallback_row.setVisible(visible and not in_header)
+        self.fallback_label.setVisible(visible)
+        self.front_view.set_fallback_background(in_header)
 
     @pyqtSlot(dict)
     def _update_telemetry(self, telemetry: dict[str, Any]) -> None:
@@ -1098,35 +1319,66 @@ class MainWindow(QMainWindow):
         )
         confidence = float(telemetry.get("confidence", self._last_confidence))
         display = map_telemetry(telemetry, confidence=confidence)
-        self.fallback_label.setText(display.fallback_reason)
-        self.fallback_label.setVisible(bool(display.fallback_reason))
+        single = bool(telemetry.get("single_camera"))
+        hide_side = single and not telemetry.get("side_preview_available", False)
+        if hide_side and not self._single_view:
+            self.side_view.reset_preview("")
+        self._single_view = hide_side
+        show_side = self.settings.stereo_enabled and not hide_side
+        if not show_side:
+            self.side_panel.hide()
+        reason = display.fallback_reason
+        if not single:
+            self.fallback_label.clear()
+        self.fallback_label.setToolTip(reason)
+        unavailable = self.settings.stereo_enabled and hide_side and reason != "Stereo disabled"
+        self._place_fallback_notice(
+            in_header=unavailable, visible=single and reason != "Stereo disabled"
+        )
+        if show_side:
+            self.side_panel.show()
         self._sync_timer.stop()
         if telemetry.get("sync_lost"):
             self._sync_expired()
             return
         if display.sync_ok:
             self._sync_timer.start(SYNC_STALE_MS)
-        _set_badge(self.sync_badge, "Camera Sync", display.sync_text, display.sync_ok)
-        _set_badge(
-            self.tracking_badge,
-            "MediaPipe Tracking",
-            display.tracking_text,
-            display.tracking_ok,
-        )
-        _set_badge(
-            self.fusion_badge,
-            "Stereo Fusion",
-            display.fusion_text,
-            display.fusion_ok,
-        )
-        _set_badge(
-            self.capture_badge,
-            "Sign Capture",
-            display.capture_text,
-            display.capture_ok,
-        )
-        self.fps_label.setText(f"{display.fps_text} | Display {self._display_fps:.1f} FPS")
-        self.confidence_bar.setValue(display.confidence_percent)
+        if single:
+            disabled = reason == "Stereo disabled"
+            message = reason or "Front camera only"
+            if not hide_side:
+                message = "Single-camera recognition · " + message
+            if unavailable:
+                message = "Second camera unavailable — single-camera mode active."
+                if self.fallback_label.text() != message:
+                    self.fallback_label.setText(message)
+                style = (
+                    f"color: {WARNING}; background: #302b24; "
+                    "border: 1px solid #594b34; border-radius: 5px; "
+                    "padding: 1px 8px; font-size: 10pt;"
+                )
+                if self.fallback_label.styleSheet() != style:
+                    self.fallback_label.setStyleSheet(style)
+            else:
+                _status(self.fallback_label, message, MUTED if disabled else WARNING)
+            tone = MUTED if disabled else WARNING
+            if hide_side:
+                _status(self.side_status, "Stereo off" if disabled else "Unavailable", tone)
+            elif self.side_view.has_frame:
+                _status(self.side_status, "Live · preview only", ACTIVE)
+            _status(self.sync_badge, "SINGLE-CAMERA", tone)
+            _status(self.fusion_badge, "Off" if disabled else "Fallback", tone)
+        else:
+            _status(self.side_status, "Live" if display.sync_ok else "Out of sync",
+                    ACTIVE if display.sync_ok else WARNING)
+            _status(self.sync_badge, display.sync_text, ACTIVE if display.sync_ok else WARNING)
+            _status(self.fusion_badge, display.fusion_text, ACTIVE if display.fusion_ok else WARNING)
+        _status(self.tracking_badge, display.tracking_text, ACTIVE if display.tracking_ok else MUTED)
+        _status(self.capture_badge, display.capture_text, ACTIVE if display.capture_ok else MUTED)
+        self.fps_label.setText(f"{self._display_fps:.1f}")
+        self.fps_label.setToolTip(display.fps_text)
+        self.fps_label.setAccessibleDescription(display.fps_text)
+        self._set_confidence(display.confidence_percent)
 
     @pyqtSlot(str)
     def _show_error(self, message: str) -> None:
@@ -1151,7 +1403,7 @@ class MainWindow(QMainWindow):
         self._finish_shutdown()
 
     def _finish_shutdown(self) -> None:
-        self._reset_stereo_status("Idle")
+        self._reset_session("Idle")
         if self._shutdown_timeout_reported:
             self.prediction_detail.setText("Shutdown complete")
             self._shutdown_timeout_reported = False
@@ -1189,24 +1441,28 @@ def _preview_overlay(frame: np.ndarray, results: Any) -> np.ndarray:
     return frame if results is None else draw_asl_overlay(frame.copy(), results)
 
 
-def _video_panel(title: str) -> VideoWidget:
-    return VideoWidget(title)
+def _panel() -> QFrame:
+    panel = QFrame()
+    panel.setObjectName("panel")
+    return panel
 
 
-def _status_badge(title: str, value: str) -> QLabel:
-    label = QLabel()
-    label.setObjectName("statusBadge")
-    _set_badge(label, title, value, False)
-    return label
+def _heading(layout: QHBoxLayout, symbol: str, title: str, size: int = 22) -> None:
+    mark = QLabel()
+    pixels = size * 2
+    pixmap = icon(symbol).pixmap(pixels, pixels)
+    pixmap.setDevicePixelRatio(2)
+    mark.setPixmap(pixmap)
+    layout.addWidget(mark)
+    layout.addWidget(label(title, "brand" if symbol == "mark" else "heading"))
 
 
-def _set_badge(label: QLabel, title: str, value: str, healthy: bool) -> None:
-    color = "#35C76F" if healthy else "#F05B5B"
-    label.setText(f"{title}: <span style='color:{color}; font-weight:700'>{value}</span>")
-
-
-def _set_viewport_frame(label: VideoWidget, frame: np.ndarray) -> None:
-    label.set_frame(frame)
+def _status(widget: QLabel, value: str, color: str = MUTED) -> None:
+    if widget.text() != value:
+        widget.setText(value)
+    style = f"color: {color};"
+    if widget.styleSheet() != style:
+        widget.setStyleSheet(style)
 
 
 def _config_get(configuration: RuntimeSettings | MutableMapping[str, Any], key: str) -> Any:

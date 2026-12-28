@@ -47,11 +47,11 @@ def test_toggle_waits_for_release_and_confidence_is_live(app, monkeypatch, enabl
         return workers[-1]
 
     def adjust(dialog):
-        dialog.confidence_slider.setValue(74)
+        dialog.confidence_value.setValue(74)
         return dialog.Accepted
 
     def toggle(dialog):
-        dialog.stereo_checkbox.setChecked(not enabled)
+        dialog.camera_mode.setCurrentIndex(int(not enabled))
         return dialog.Accepted
 
     window = MainWindow(RuntimeSettings(stereo_enabled=enabled), worker_factory=factory)
@@ -136,7 +136,9 @@ def test_front_continues_with_visible_reason(app, monkeypatch, tmp_path, case, r
     def factory(index, *, camera_id, **kwargs):
         opened.append(index)
         if camera_id == "side":
-            raise RuntimeError("device busy")
+            if case == "unavailable":
+                raise RuntimeError("device busy")
+            return Camera("side", [1])
         return front
 
     worker = PipelineWorker(
@@ -144,10 +146,11 @@ def test_front_continues_with_visible_reason(app, monkeypatch, tmp_path, case, r
         camera_factory=factory, extractor_factory=Extractor, inference_engine=object(),
         calibration=StereoCalibration(*make_projection_matrices()) if case == "unavailable" else None,
     )
-    window = MainWindow()
+    window = MainWindow(worker.settings)
     window.worker = worker
     worker.telemetry_ready.connect(window._update_telemetry)
     observed = []
+    notices = []
     errors = []
     worker.error_occurred.connect(errors.append)
 
@@ -155,6 +158,8 @@ def test_front_continues_with_visible_reason(app, monkeypatch, tmp_path, case, r
         until(app, lambda: bool(worker._extraction_times))
         app.processEvents()
         observed.append(camera.is_running)
+        notices.append((window.fallback_label.text(), window.fallback_label.toolTip(),
+                        not window.fallback_label.isHidden(), window.sync_badge.text()))
         worker.stop()
 
     monkeypatch.setattr(worker, "_display_loop", display)
@@ -162,10 +167,14 @@ def test_front_continues_with_visible_reason(app, monkeypatch, tmp_path, case, r
     app.processEvents()
     assert not errors
     assert observed == [True]
-    assert opened == ([0, 1] if case == "unavailable" else [0])
-    assert reason in window.fallback_label.text()
-    assert not window.fallback_label.isHidden()
-    assert "SINGLE-CAMERA" in window.sync_badge.text()
+    assert opened == ([0] if case == "same" else [0, 1])
+    message, detail, visible, sync_status = notices[0]
+    assert reason in detail
+    assert visible and "SINGLE-CAMERA" in sync_status
+    if case in ("missing", "invalid"):
+        assert reason in message
+    else:
+        assert message == "Second camera unavailable — single-camera mode active."
     window.close()
 
 
@@ -222,6 +231,7 @@ def test_side_loss_keeps_front_processing(app, monkeypatch, condition):
     front = Camera("front", [100, 200, 300, 400, 500])
     side = Camera("side")
     side.is_running = condition != "disconnected"
+    worker._side_camera = side
     now = 0.0
 
     def next_side(*, timeout):
@@ -250,7 +260,8 @@ def test_side_loss_keeps_front_processing(app, monkeypatch, condition):
     expected = "No synchronized pairs" if condition == "out_of_sync" else "Side camera 1 stopped"
     assert expected in states[-1]["fallback_reason"]
     assert states[-1]["single_camera"] and states[-1]["mediapipe_tracking"]
-    assert not side.is_running
+    assert side.is_running == (condition == "out_of_sync")
+    assert (worker._side_camera is side) == (condition == "out_of_sync")
 
 
 def test_silence_expires_and_single_camera_cancels_timer(app, monkeypatch):
@@ -265,3 +276,88 @@ def test_silence_expires_and_single_camera_cancels_timer(app, monkeypatch):
     assert "SINGLE-CAMERA" in window.sync_badge.text()
     assert window.fallback_label.text() == "Side stopped"
     window.close()
+
+
+@pytest.mark.parametrize("calibrated", [False, True])
+def test_dual_camera_keeps_live_preview_when_calibration_unavailable(app, monkeypatch, calibrated):
+    """Both live capture handles are owned even when only front recognition runs."""
+    calibration = StereoCalibration(*make_projection_matrices()) if calibrated else StereoCalibration()
+    front = Camera("front", [1])
+    side = Camera("side", [1])
+    for camera, shade in ((front, 40), (side, 120)):
+        camera.peek_latest_frame = lambda camera=camera, shade=shade: TimestampedFrame(
+            camera_id=camera.name, frame_index=1, timestamp_ns=1,
+            frame_buffer=np.full((2, 2, 3), shade, dtype=np.uint8), health_meta={})
+    worker = PipelineWorker(RuntimeSettings(stereo_enabled=True), calibration=calibration,
+                            camera_factory=lambda index, **kwargs: (front, side)[index])
+    window = MainWindow(worker.settings)
+    window.worker = worker
+    window.show()
+    states = []
+    worker.telemetry_ready.connect(states.append)
+    worker.telemetry_ready.connect(window._update_telemetry)
+    try:
+        camera, first = worker._open_camera(0, "front")
+        recognition_side, first_side = worker._open_side_camera(0, first)
+        assert worker._side_camera is side and side.is_running
+        assert (recognition_side is side) == calibrated
+        assert (first_side is not None) == calibrated
+        if not calibrated:
+            assert states[-1]["single_camera"] and states[-1]["side_preview_available"]
+        published = []
+
+        def deliver(front_frame, side_frame):
+            published.append((front_frame.copy(), side_frame.copy()))
+            window._update_frames(front_frame, side_frame)
+            if len(published) == 1:
+                side.request_stop()
+            else:
+                worker.stop()
+
+        monkeypatch.setattr(worker, "_publish_frames", deliver)
+        worker._display_loop(camera)
+        assert published[0][0].mean() == 40 and published[0][1].mean() == 120
+        assert published[1][1].size == 0
+        assert not window.side_view.has_frame
+        assert window.side_status.text() == "Unavailable"
+        worker._shutdown_resources(None)
+        assert not front.is_running and not side.is_running
+    finally:
+        worker.stop()
+        worker._shutdown_resources(None)
+        window.close()
+
+
+def test_preview_staleness_clears_cached_side_frame_without_waiting_for_fusion(app, monkeypatch):
+    worker = PipelineWorker(RuntimeSettings(stereo_enabled=True))
+    front, side = Camera("front"), Camera("side")
+    worker._side_camera = side
+    def fresh():
+        fresh.index += 1
+        return TimestampedFrame(camera_id="front", frame_index=fresh.index, timestamp_ns=1,
+                                frame_buffer=np.ones((2, 2, 3), dtype=np.uint8), health_meta={})
+    fresh.index = 0
+    front.peek_latest_frame = fresh
+    # The capture backend still reports running but never changes its cached frame.
+    side.peek_latest_frame = lambda: frame("side", 1)
+    worker._single_camera("Missing calibration", keep_preview=True)
+    states = []
+    monkeypatch.setattr(worker, "_publish_telemetry", states.append)
+    segmenter = SimpleNamespace(append=lambda _: None, state=SimpleNamespace(value="Waiting"))
+    monkeypatch.setattr("ui.dashboard.PREVIEW_STALE_S", 0.001)
+    published = []
+
+    def collect(front_frame, side_frame):
+        published.append(side_frame.size)
+        worker._process_single_frame(frame("front", 1), Extractor(), None, segmenter, 0, 0)
+        if len(published) == 2:
+            side.peek_latest_frame = fresh
+        if len(published) >= 3:
+            worker.stop()
+
+    monkeypatch.setattr(worker, "_publish_frames", collect)
+    worker._display_loop(front)
+    assert published == [12, 0, 12]
+    assert [s["side_preview_available"] for s in states] == [True, False, True]
+    assert "stopped delivering" in states[1]["fallback_reason"]
+    assert states[2]["fallback_reason"] == "Missing calibration"

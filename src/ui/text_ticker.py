@@ -6,8 +6,10 @@ import time
 from collections.abc import Callable
 
 from PyQt5.QtCore import pyqtSlot
-from PyQt5.QtGui import QFont, QTextCursor
-from PyQt5.QtWidgets import QTextEdit, QVBoxLayout, QWidget
+from PyQt5.QtGui import QColor, QFont, QTextCursor
+from PyQt5.QtWidgets import QSizePolicy, QTextEdit, QVBoxLayout, QWidget
+
+from .theme import TICKER_THEME
 
 
 class TranslationTicker(QWidget):
@@ -34,18 +36,24 @@ class TranslationTicker(QWidget):
         self.text_display.setObjectName("translationText")
         self.text_display.setReadOnly(True)
         self.text_display.setAcceptRichText(False)
-        self.text_display.setFont(QFont("Segoe UI", 26, QFont.DemiBold))
-        self.text_display.setPlaceholderText(
-            "Make one sign, then lower your hands. Recognized signs appear here…"
-        )
-        self.text_display.setStyleSheet(
-            "QTextEdit { background: #0E1726; color: #FFFFFF; "
-            "border: 2px solid #FFC107; border-radius: 6px; padding: 12px; }"
-        )
+        self.text_display.setFont(QFont("Segoe UI", 32, QFont.DemiBold))
+        self.text_display.setAccessibleName("Translation")
+        self.text_display.setPlaceholderText("Signs appear here…")
+        self.text_display.setTabChangesFocus(True)
+        self.text_display.setStyleSheet(TICKER_THEME)
+        self.text_display.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        self.text_display.setMinimumHeight(80)
+
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.text_display)
+
+    def set_presentation(self, enabled: bool) -> None:
+        style = TICKER_THEME.replace("32pt", "42pt") if enabled else TICKER_THEME
+        self.text_display.setStyleSheet(style)
+        self.text_display.setMinimumHeight(100 if enabled else 80)
+        self.text_display.ensureCursorVisible()
 
     @property
     def glosses(self) -> tuple[str, ...]:
@@ -85,7 +93,14 @@ class TranslationTicker(QWidget):
         self.text_display.moveCursor(QTextCursor.End)
         if self._glosses:
             self.text_display.insertPlainText(" ")
+        start = self.text_display.textCursor().position()
         self.text_display.insertPlainText(normalized)
+        # A transient selection leaves the plain text and user cursor intact.
+        latest = QTextEdit.ExtraSelection()
+        latest.cursor = self.text_display.textCursor()
+        latest.cursor.setPosition(start, QTextCursor.KeepAnchor)
+        latest.format.setForeground(QColor("#86c8c5"))
+        self.text_display.setExtraSelections([latest])
         self._glosses.append(normalized)
         self._last_gloss = normalized
         self.text_display.ensureCursorVisible()
@@ -98,6 +113,7 @@ class TranslationTicker(QWidget):
         self._last_gloss = None
         self._idle_since = None
         self._was_idle = False
+        self.text_display.setExtraSelections([])
         self.text_display.clear()
 
 

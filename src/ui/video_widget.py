@@ -8,17 +8,41 @@ from PyQt5.QtGui import QColor, QImage, QPainter
 from PyQt5.QtWidgets import QLabel, QWidget
 
 
+from .theme import icon
+
+
 class VideoWidget(QLabel):
     """Keep the NumPy frame alive while QImage wraps its memory for painting."""
 
     def __init__(self, title: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.title = title
+        self._camera_icon = icon("camera", "#78929f")
         self._frame: np.ndarray | None = None
         self._image: QImage | None = None
         self.setObjectName("videoViewport")
-        self.setMinimumSize(420, 320)
+        self.setAccessibleName(title)
+        self.placeholder = title
+        self._letterbox_color = QColor("#080808")
+        self.setMinimumSize(220, 94)
         self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+
+    @property
+    def has_frame(self) -> bool:
+        return self._image is not None
+
+    def set_fallback_background(self, enabled: bool) -> None:
+        """Blend the unused fitted-preview area into the surrounding panel."""
+        color = QColor("#19232a" if enabled else "#080808")
+        if color != self._letterbox_color:
+            self._letterbox_color = color
+            self.update()
+
+    def reset_preview(self, placeholder: str) -> None:
+        self._image = None
+        self._frame = None
+        self.placeholder = placeholder
+        self.update()
 
     @pyqtSlot(np.ndarray)
     def set_frame(self, frame: np.ndarray) -> None:
@@ -39,11 +63,13 @@ class VideoWidget(QLabel):
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#080808"))
+        painter.fillRect(self.rect(), self._letterbox_color)
         image = self._image
         if image is None:
-            painter.setPen(QColor("#FFFFFF"))
-            painter.drawText(self.rect(), Qt.AlignCenter, self.title)
+            painter.setPen(QColor("#b2bfd1"))
+            center = self.rect().center()
+            self._camera_icon.paint(painter, center.x() - 18, center.y() - 32, 36, 36)
+            painter.drawText(self.rect().translated(0, 22), Qt.AlignCenter, self.placeholder)
             return
         scale = min(self.width() / image.width(), self.height() / image.height())
         target_width = image.width() * scale
