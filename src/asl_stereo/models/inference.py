@@ -16,7 +16,7 @@ from torch import nn
 from asl_stereo.contracts import Prediction
 from asl_stereo.translation.confidence_filter import ConfidenceFilter
 
-from .checkpoint import load_class_map, load_model_weights
+from .checkpoint import ModelArtifactError, load_class_map, load_model_weights
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +64,8 @@ class InferenceEngine:
             self.feature_alignment_enabled = bool(getattr(self.model, "feature_alignment_enabled", False))
         expected_classes = getattr(self.model, "num_classes", None)
         if expected_classes is not None and expected_classes != len(self.class_map):
+            if checkpoint_path is not None:
+                raise ModelArtifactError("class map size does not match model num_classes")
             raise ValueError("class map size does not match model num_classes")
         self.model.eval()
         self.last_latency_ms: float | None = None
@@ -72,6 +74,14 @@ class InferenceEngine:
         self, checkpoint_path: Path, *, strict_weights: bool
     ) -> nn.Module:
         """Load a TorchScript production artifact or a restricted state checkpoint."""
+        try:
+            if not checkpoint_path.is_file():
+                raise ModelArtifactError(f"Model artifact missing or not a file: {checkpoint_path}")
+        except OSError as error:
+            raise ModelArtifactError(
+                f"Cannot access model artifact: {type(error).__name__}: {error}"
+            ) from error
+
         if checkpoint_path.suffix.lower() == ".pt":
             extra_files = {"metadata.json": ""}
             try:
@@ -80,16 +90,39 @@ class InferenceEngine:
                     map_location=self.device,
                     _extra_files=extra_files,
                 )
-            except RuntimeError:
+            except RuntimeError as script_error:
                 # Some legacy state dictionaries use a .pt suffix.
-                load_model_weights(
-                    self.model, checkpoint_path, strict=strict_weights
-                )
-                return self.model
-            self._validate_torchscript_metadata(extra_files["metadata.json"])
-            return scripted.to(self.device)
+                try:
+                    return self._load_state_artifact(checkpoint_path, strict_weights=strict_weights)
+                except ModelArtifactError as state_error:
+                    raise ModelArtifactError(
+                        f"TorchScript load failed ({type(script_error).__name__}: {script_error}); "
+                        f"{state_error}"
+                    ) from state_error
+            except (OSError, ValueError) as error:
+                raise ModelArtifactError(
+                    f"TorchScript load failed ({type(error).__name__}: {error})"
+                ) from error
 
-        load_model_weights(self.model, checkpoint_path, strict=strict_weights)
+            try:
+                self._validate_torchscript_metadata(extra_files["metadata.json"])
+            except ValueError as error:
+                raise ModelArtifactError(f"TorchScript validation failed: {error}") from error
+            try:
+                return scripted.to(self.device)
+            except RuntimeError as error:
+                raise ModelArtifactError(f"TorchScript CPU placement failed: {error}") from error
+
+        return self._load_state_artifact(checkpoint_path, strict_weights=strict_weights)
+
+    def _load_state_artifact(self, checkpoint_path: Path, *, strict_weights: bool) -> nn.Module:
+        try:
+            load_model_weights(self.model, checkpoint_path, strict=strict_weights)
+        except (OSError, RuntimeError, ValueError) as error:
+            raise ModelArtifactError(
+                f"Restricted checkpoint load or validation failed "
+                f"({type(error).__name__}: {error})"
+            ) from error
         return self.model
 
     def _validate_torchscript_metadata(self, raw_metadata: str | bytes) -> None:
@@ -99,15 +132,30 @@ class InferenceEngine:
             metadata = json.loads(raw_metadata)
         except (json.JSONDecodeError, UnicodeDecodeError, TypeError) as exc:
             raise ValueError("TorchScript artifact metadata is invalid") from exc
-        if int(metadata.get("window_size", -1)) != 45:
+        if not isinstance(metadata, dict):
+            raise ValueError("TorchScript metadata must be a JSON object")
+        try:
+            window_size = int(metadata.get("window_size", -1))
+            feature_dim = int(metadata.get("feature_dim", -1))
+            num_classes = int(metadata.get("num_classes", -1))
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError("TorchScript metadata dimensions must be integers") from error
+        if window_size != 45:
             raise ValueError("TorchScript window_size must be 45")
-        if int(metadata.get("feature_dim", -1)) != 138:
+        if feature_dim != 138:
             raise ValueError("TorchScript feature_dim must be 138")
-        if int(metadata.get("num_classes", -1)) != len(self.class_map):
+        if num_classes != len(self.class_map):
             raise ValueError("class map size does not match TorchScript metadata")
         embedded_map = metadata.get("class_map")
-        if embedded_map is not None and load_class_map(embedded_map) != self.class_map:
-            raise ValueError("class map does not match TorchScript metadata")
+        if embedded_map is not None:
+            if not isinstance(embedded_map, (dict, list)):
+                raise ValueError("TorchScript class map must be an embedded object or list")
+            try:
+                normalized_map = load_class_map(embedded_map)
+            except (TypeError, ValueError, OverflowError) as error:
+                raise ValueError("TorchScript class map is invalid") from error
+            if normalized_map != self.class_map:
+                raise ValueError("class map does not match TorchScript metadata")
         alignment = metadata.get("feature_alignment", "none")
         if alignment not in ("none", "dominant_right_neutral_prefix_v1"):
             raise ValueError("unsupported feature alignment version")

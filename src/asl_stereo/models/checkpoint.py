@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import pickle
+import struct
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
@@ -26,6 +28,10 @@ CHECKPOINT_KEYS = {
 LOGGER = logging.getLogger(__name__)
 _REPLACE_ATTEMPTS = 5
 _REPLACE_RETRY_SECONDS = 0.1
+
+
+class ModelArtifactError(ValueError):
+    """A model file could not be decoded or validated for inference."""
 
 
 def _resolve_checkpoint_output_path(output_path: str | Path) -> tuple[Path, str]:
@@ -60,9 +66,22 @@ def _replace_checkpoint_with_retry(temporary_path: Path, output_path: Path) -> N
 
 
 def load_checkpoint(checkpoint_path: str | Path) -> Mapping[str, Any]:
-    payload = torch.load(
-        Path(checkpoint_path), map_location=torch.device("cpu"), weights_only=True
-    )
+    try:
+        payload = torch.load(
+            Path(checkpoint_path), map_location=torch.device("cpu"), weights_only=True
+        )
+    except (pickle.UnpicklingError, EOFError, IndexError, KeyError, TypeError, struct.error) as error:
+        # The restricted PyTorch unpickler can also raise stack/memo errors
+        # or type/struct errors when an opcode is malformed or truncated.
+        detail = str(error) or "unexpected end of checkpoint data"
+        if isinstance(error, pickle.UnpicklingError) and "WeightsUnpickler error:" in detail:
+            # Keep the decoder's reason without recommending an unsafe retry.
+            # The original exception remains available through __cause__.
+            detail = detail.split("WeightsUnpickler error:", 1)[1].strip()
+        raise ModelArtifactError(
+            f"Restricted deserialization failed for {checkpoint_path}: "
+            f"{type(error).__name__}: {detail}"
+        ) from error
     if not isinstance(payload, Mapping):
         raise ValueError("checkpoint must contain a mapping")
     return payload
@@ -88,6 +107,8 @@ def load_model_weights(
             model.feature_alignment_enabled = False
     if not isinstance(state_dict, Mapping):
         raise ValueError("checkpoint must contain a state dictionary")
+    if any(not isinstance(name, str) for name in state_dict):
+        raise ValueError("checkpoint parameter names must be strings")
     model.load_state_dict(state_dict, strict=strict)
     return model
 
@@ -178,18 +199,27 @@ def save_class_map(class_map: Mapping[int, str], output_path: str | Path) -> Pat
 
 def _validate_checkpoint_schema(model: nn.Module, checkpoint: Mapping[str, Any]) -> None:
     expected_classes = getattr(model, "num_classes", None)
-    if expected_classes is not None and int(checkpoint["num_classes"]) != expected_classes:
+    try:
+        num_classes = int(checkpoint["num_classes"])
+        feature_dim = int(checkpoint["feature_dim"])
+        window_size = int(checkpoint["window_size"])
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError("checkpoint dimensions must be integers") from error
+    if expected_classes is not None and num_classes != expected_classes:
         raise ValueError("checkpoint num_classes does not match model")
     expected_features = getattr(model, "input_features", None)
-    if expected_features is not None and int(checkpoint["feature_dim"]) != expected_features:
+    if expected_features is not None and feature_dim != expected_features:
         raise ValueError("checkpoint feature_dim does not match model")
-    if int(checkpoint["window_size"]) != 45:
+    if window_size != 45:
         raise ValueError("checkpoint window_size must be 45")
     if str(checkpoint["model_type"]) != "bilstm_attention":
         raise ValueError("unsupported checkpoint model_type")
     # Legacy checkpoints predate the in-memory transform. Do not silently
     # reinterpret their trained coordinate semantics when loading them.
-    enabled = bool(checkpoint.get("model_config", {}).get("align_features", False))
+    config = checkpoint.get("model_config", {})
+    if not isinstance(config, Mapping):
+        raise ValueError("checkpoint model_config must be a mapping")
+    enabled = bool(config.get("align_features", False))
     version = checkpoint.get("feature_alignment", "none")
     if version not in ("none", "dominant_right_neutral_prefix_v1"):
         raise ValueError("unsupported checkpoint feature alignment version")
@@ -224,6 +254,7 @@ def load_class_map(
 
 __all__ = [
     "CHECKPOINT_KEYS",
+    "ModelArtifactError",
     "load_checkpoint",
     "load_class_map",
     "load_model_weights",

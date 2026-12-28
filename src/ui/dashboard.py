@@ -38,7 +38,7 @@ from asl_stereo.capture import CameraWorker, DropReason, Synchronizer, SyncWatch
 from asl_stereo.contracts import TimestampedFrame
 from asl_stereo.landmarks import PoseHandsExtractor, draw_asl_overlay
 from asl_stereo.models import InferenceEngine, SignSequenceClassifier
-from asl_stereo.models.checkpoint import load_class_map
+from asl_stereo.models.checkpoint import ModelArtifactError, load_class_map
 from asl_stereo.models.feature_alignment import align_feature_window
 from asl_stereo.preprocessing import (
     GestureSegmenter,
@@ -228,26 +228,27 @@ class PipelineWorker(QThread):
         torch.set_num_threads(1)
         class_map = load_class_map(PROJECT_ROOT / "configs" / "class_map.json")
         failures: list[str] = []
+        last_error: ModelArtifactError | None = None
         for artifact in (
             PROJECT_ROOT / "weights" / "optimized_model.pt",
             PROJECT_ROOT / "weights" / "best_model.pth",
         ):
-            if not artifact.is_file():
-                failures.append(f"{artifact}: missing")
-                continue
             try:
                 self.inference_engine = InferenceEngine(
                     SignSequenceClassifier(num_classes=len(class_map)),
                     class_map,
                     checkpoint_path=artifact,
                 )
-            except (OSError, RuntimeError, ValueError, KeyError) as error:
+            except ModelArtifactError as error:
+                last_error = error
                 failures.append(f"{artifact}: {error}")
                 LOGGER.warning("Model artifact unavailable: %s (%s)", artifact, error)
                 continue
+            if failures:
+                LOGGER.warning("Using fallback model: %s", artifact)
             print(f"[GUI INFO] Loaded model: {artifact}", flush=True)
             return
-        raise RuntimeError("No usable model artifact. " + "; ".join(failures))
+        raise RuntimeError("No usable model artifact. " + "; ".join(failures)) from last_error
 
     def _single_camera(self, reason: str, *, keep_preview: bool = False) -> None:
         self._fallback_reason = reason
