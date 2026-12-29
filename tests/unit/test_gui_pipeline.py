@@ -447,16 +447,21 @@ def test_held_sign_must_return_to_waiting_before_repeat(app, monkeypatch):
     monkeypatch.setattr(window.ticker, "_clock", lambda: now)
     extractor, segmenter = _FakeExtractor(), GestureSegmenter(max_frames=30)
     position = _run_frames(worker, extractor, segmenter, 0, 30)
-    assert window.ticker.text == "HELLO"
+    assert window.ticker.text == ""
     now = 4.0
     position = _run_frames(worker, extractor, segmenter, position, 15)
+    assert engine.calls == 0
+    worker.prediction_ready.emit("HELLO", 0.8, 3.0)
     worker.prediction_ready.emit("HELLO", 0.8, 3.0)
     assert window.ticker.text == "HELLO"
     extractor.signing = False
     position = _run_frames(worker, extractor, segmenter, position, 8)
     worker.telemetry_ready.emit({"sync_lost": True})
     extractor.signing = True
-    _run_frames(worker, extractor, segmenter, position, 30)
+    position = _run_frames(worker, extractor, segmenter, position, 30)
+    assert window.ticker.text == "HELLO"
+    extractor.signing = False
+    _run_frames(worker, extractor, segmenter, position, 8)
     assert window.ticker.text == "HELLO HELLO"
     window.close()
 

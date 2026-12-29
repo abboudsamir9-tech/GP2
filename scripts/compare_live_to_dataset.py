@@ -35,6 +35,7 @@ import torch
 
 from asl_stereo.artifact_io import reading, staged_outputs
 from asl_stereo.artifact_validation import compact_labels, compact_map
+from asl_stereo.contracts.frames import frame_is_fresh
 from asl_stereo.models.feature_alignment import align_feature_window
 
 try:
@@ -235,12 +236,21 @@ def capture_clips(
                 if frame is None:
                     if not camera.is_running:
                         raise RuntimeError("the camera stopped delivering frames")
+                    segmenter.expire_capture(time.monotonic_ns())
                     continue
                 landmarks = extractor.process(
                     frame.frame_buffer,
                     timestamp_ns=frame.timestamp_ns,
                     frame_index=frame.frame_index,
                 )
+                # CameraWorker supplies host acquisition metadata. Synthetic
+                # replay sources may instead use a relative capture clock.
+                if ("read_started_ns" in frame.health_meta
+                        and not frame_is_fresh(frame, time.monotonic_ns())):
+                    segmenter.expire_capture(time.monotonic_ns())
+                    continue
+                if not segmenter.accept_capture(frame):
+                    continue
                 before = segmenter.state
                 clip = segmenter.append(landmarks.coordinates)
                 after = segmenter.state

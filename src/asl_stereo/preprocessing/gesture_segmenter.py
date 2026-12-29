@@ -15,9 +15,10 @@ from enum import Enum
 import numpy as np
 import numpy.typing as npt
 
-from asl_stereo.contracts import JOINT_COUNT
+from asl_stereo.contracts import JOINT_COUNT, TimestampedFrame
+from asl_stereo.contracts.frames import FRAME_FRESHNESS_NS, frame_origin_ns
 
-from .windows import active_frame_mask
+from .windows import POSE_JOINT_SLICE, active_frame_mask
 
 # Fewer active frames than this is a flicker or a hand passing by, not a sign.
 # Live recordings around 20 FPS can contain valid six- or seven-frame signs.
@@ -60,10 +61,68 @@ class GestureSegmenter:
         self._frames: list[npt.NDArray[np.float32]] = []
         self._active_count = 0
         self._missing_run = 0
+        self._inactive_run = 0
+        # Retain only capture identities, not camera images. Roles are distinct
+        # even when both cameras have the same session or frame index.
+        self._capture_records: dict[str, tuple[int, int | None, int, int]] = {}
+        self._capture_roles: tuple[str, ...] = ()
+        self._last_capture_ns: int | None = None
+        self._capture_floor_ns = 0
 
     @property
     def state(self) -> GestureState:
         return self._state
+
+    def interrupt(self) -> None:
+        """Discard an unfinished sign; rearm only after observed hands-down."""
+        was_active = self._state is not GestureState.WAITING
+        self.reset()
+        if was_active:
+            self._state = GestureState.LOWER_HANDS
+
+    def expire_capture(self, now_ns: int) -> None:
+        """A prolonged lack of usable observations is not hands-down evidence."""
+        if (self._last_capture_ns is not None
+                and now_ns - self._last_capture_ns >= FRAME_FRESHNESS_NS):
+            self.interrupt()
+            self._capture_floor_ns = now_ns
+            self._last_capture_ns = None
+
+    def accept_capture(self, *frames: TimestampedFrame, side_generation: int = 0) -> bool:
+        """Admit ordered, already freshness-checked observations for segmentation.
+
+        Use the existing host freshness interval as a discontinuity bound.
+        Skipped frame indices alone are normal with bounded capture queues.
+        """
+        roles = tuple(frame.camera_id for frame in frames)
+        discontinuity = bool(self._capture_roles and roles != self._capture_roles)
+        records = {}
+        for frame in frames:
+            if frame_origin_ns(frame) < self._capture_floor_ns:
+                return False
+            generation = side_generation if frame.camera_id == "side" else 0
+            session = frame.health_meta.get("camera_session")
+            record = (generation, session, frame.frame_index, frame.timestamp_ns)
+            previous = self._capture_records.get(frame.camera_id)
+            if previous is not None:
+                old_generation, old_session, old_index, old_stamp = previous
+                if generation < old_generation or frame.timestamp_ns < old_stamp:
+                    return False
+                if generation == old_generation:
+                    if session is not None and old_session is not None and session < old_session:
+                        return False
+                    if session == old_session and frame.frame_index <= old_index:
+                        return False
+                if ((generation, session) != (old_generation, old_session)
+                        or frame.timestamp_ns - old_stamp >= FRAME_FRESHNESS_NS):
+                    discontinuity = True
+            records[frame.camera_id] = record
+        if discontinuity:
+            self.interrupt()
+        self._capture_records.update(records)
+        self._capture_roles = roles
+        self._last_capture_ns = min(frame.timestamp_ns for frame in frames)
+        return True
 
     def append(self, landmarks: npt.ArrayLike) -> npt.NDArray[np.float32] | None:
         """Add one frame; return the finished clip ``(T, 46, 3)`` or ``None``."""
@@ -73,9 +132,10 @@ class GestureSegmenter:
         # Infinity is never a real coordinate; treat it as "not tracked".
         frame[np.isinf(frame)] = np.nan
         active = bool(active_frame_mask(frame[np.newaxis])[0])
+        observed_absence = not active and bool(np.isfinite(frame[POSE_JOINT_SLICE]).all())
 
         if self._state is GestureState.LOWER_HANDS:
-            self._missing_run = 0 if active else self._missing_run + 1
+            self._missing_run = self._missing_run + 1 if observed_absence else 0
             if self._missing_run >= self.end_patience:
                 self.reset()
             return None
@@ -85,23 +145,28 @@ class GestureSegmenter:
                 return None
             self._state = GestureState.RECORDING
 
+        # At the exact cap, keep the bounded clip pending a natural end.
+        # A further active frame would exceed the cap and must not classify.
+        if active and len(self._frames) >= self.max_frames:
+            self.interrupt()
+            return None
         self._frames.append(frame)
         if active:
             self._active_count += 1
             self._missing_run = 0
+            self._inactive_run = 0
         else:
-            self._missing_run += 1
+            self._inactive_run += 1
+            self._missing_run = self._missing_run + 1 if observed_absence else 0
 
         if self._missing_run >= self.end_patience:
             clip = self._finish()
             self.reset()
             return clip
-        if len(self._frames) - self._missing_run >= self.max_frames:
-            clip = self._finish()
-            self.reset()
-            # The hands are still up: do not start a second clip from them.
-            self._state = GestureState.LOWER_HANDS
-            return clip
+        if self._inactive_run >= self.end_patience:
+            # The body was not continuously observable in this interval.
+            # We cannot establish a completed sign from lost tracking.
+            self.interrupt()
         return None
 
     def _finish(self) -> npt.NDArray[np.float32] | None:
@@ -116,6 +181,7 @@ class GestureSegmenter:
         self._frames = []
         self._active_count = 0
         self._missing_run = 0
+        self._inactive_run = 0
 
 
 __all__ = [

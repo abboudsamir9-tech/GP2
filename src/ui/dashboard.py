@@ -601,6 +601,7 @@ class PipelineWorker(QThread):
             recovery_candidate = None
 
             while not self._stop_event.is_set():
+                segmenter.expire_capture(self._monotonic_ns())
                 if not front_camera.is_running:
                     raise RuntimeError(f"front camera stopped: {front_camera.last_error!r}")
                 with self._resource_lock:
@@ -616,7 +617,7 @@ class PipelineWorker(QThread):
                         side_extractor.close()
                         side_extractor = None
                     synchronizer.purge()
-                    segmenter.reset()
+                    segmenter.interrupt()
                 if side_camera is None:
                     if current_side is not None and not current_side.is_running:
                         self._lose_side(current_side, f"Side camera {self.settings.side_camera_index} stopped")
@@ -648,7 +649,7 @@ class PipelineWorker(QThread):
                                 side_camera = candidate
                                 side_extractor = self._extractor_factory()
                                 matcher = StereoMatcher(calibration, fallback_scope="frame")
-                                segmenter.reset()
+                                segmenter.interrupt()
                                 last_pair_time = last_side_time = time.monotonic()
                                 self._process_pair(
                                     pair, front_extractor, side_extractor, matcher, preprocessor,
@@ -700,7 +701,7 @@ class PipelineWorker(QThread):
 
                 if watchdog.should_purge():
                     watchdog.purge()
-                    segmenter.reset()
+                    segmenter.interrupt()
                     previous_sync_rejects = synchronizer.sync_rejects
                 if not pairs:
                     if time.monotonic() - last_front_time > CAMERA_TIMEOUT_S:
@@ -719,7 +720,7 @@ class PipelineWorker(QThread):
                             side_extractor.close()
                             side_extractor = None
                         synchronizer.purge()
-                        segmenter.reset()
+                        segmenter.interrupt()
                     elif new_rejects or now - last_pair_time >= SYNC_STALE_MS / 1000:
                         # No pair means there is no measured delta to display.
                         self._publish_telemetry({
@@ -867,6 +868,8 @@ class PipelineWorker(QThread):
             side_camera is not None and not self._side_is_current(side_camera)
         ):
             return
+        if not segmenter.accept_capture(pair.front, pair.side, side_generation=side_generation):
+            return
         confidence = self._classify_gesture(
             segmenter.append(fused.coordinates),
             preprocessor,
@@ -909,6 +912,8 @@ class PipelineWorker(QThread):
             frame_index=frame.frame_index,
         )
         if not _fresh_bgr(frame, self._monotonic_ns()):
+            return
+        if not segmenter.accept_capture(frame):
             return
         with self._overlay_lock:
             self._front_overlay_results = front_extractor.last_results

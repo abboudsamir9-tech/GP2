@@ -92,7 +92,8 @@ class Extractor:
 
 
 def frame(name, stamp):
-    return TimestampedFrame(camera_id=name, frame_index=0, timestamp_ns=stamp,
+    # The scripted clock is strictly ordered, so use its tick as frame identity.
+    return TimestampedFrame(camera_id=name, frame_index=stamp, timestamp_ns=stamp,
                             frame_buffer=np.zeros((2, 2, 3), dtype=np.uint8), health_meta={})
 
 
@@ -347,7 +348,8 @@ def test_preview_staleness_clears_cached_side_frame_without_waiting_for_fusion(a
     worker._single_camera("Missing calibration", keep_preview=True)
     states = []
     monkeypatch.setattr(worker, "_publish_telemetry", states.append)
-    segmenter = SimpleNamespace(append=lambda _: None, state=SimpleNamespace(value="Waiting"))
+    segmenter = SimpleNamespace(accept_capture=lambda *_: True, append=lambda _: None,
+                                state=SimpleNamespace(value="Waiting"))
     monkeypatch.setattr("ui.dashboard.PREVIEW_STALE_S", 0.001)
     published = []
 
