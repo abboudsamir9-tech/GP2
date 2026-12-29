@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from bisect import bisect_left, insort_right
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from threading import RLock
 
 from asl_stereo.contracts import SynchronizedFramePair, TimestampedFrame
+from asl_stereo.contracts.frames import frame_is_fresh
 
 
 @dataclass(order=True, slots=True)
@@ -26,6 +28,7 @@ class Synchronizer:
         side_camera_id: str = "side",
         tolerance_ns: int = 40_000_000,
         max_queue_size: int = 150,
+        monotonic_ns: Callable[[], int] | None = None,
     ) -> None:
         if not front_camera_id or not side_camera_id:
             raise ValueError("camera identifiers must be non-empty")
@@ -46,6 +49,7 @@ class Synchronizer:
         self.side_camera_id = side_camera_id
         self.tolerance_ns = tolerance_ns
         self.max_queue_size = max_queue_size
+        self._monotonic_ns = monotonic_ns
         self._front: list[_QueuedFrame] = []
         self._side: list[_QueuedFrame] = []
         self._lock = RLock()
@@ -58,6 +62,15 @@ class Synchronizer:
         """Insert one frame and emit its nearest valid cross-camera match."""
         with self._lock:
             own_queue, other_queue, is_front = self._route(frame.camera_id)
+            if self._monotonic_ns is not None:
+                now_ns = self._monotonic_ns()
+                for queue in (own_queue, other_queue):
+                    retained = [item for item in queue if frame_is_fresh(item.frame, now_ns)]
+                    self._sync_rejects += len(queue) - len(retained)
+                    queue[:] = retained
+                if not frame_is_fresh(frame, now_ns):
+                    self._sync_rejects += 1
+                    return None
             queued = _QueuedFrame(
                 timestamp_ns=frame.timestamp_ns,
                 insertion_order=self._insertion_order,

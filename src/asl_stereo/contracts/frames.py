@@ -11,6 +11,26 @@ import numpy.typing as npt
 
 from .validation import require_non_negative_int
 
+FRAME_FRESHNESS_NS = 500_000_000
+
+
+def frame_origin_ns(frame: TimestampedFrame) -> int:
+    """Conservative host acquisition bound, before a possibly delayed read."""
+    return frame.health_meta.get("read_started_ns", frame.timestamp_ns)
+
+
+def frame_is_fresh(
+    frame: TimestampedFrame | None, now_ns: int, max_age_ns: int = FRAME_FRESHNESS_NS
+) -> bool:
+    if frame is None:
+        return False
+    origin = frame_origin_ns(frame)
+    return (
+        isinstance(origin, int) and not isinstance(origin, bool)
+        and 0 <= origin <= frame.timestamp_ns <= now_ns
+        and now_ns - origin < max_age_ns
+    )
+
 
 @dataclass(frozen=True, slots=True)
 class TimestampedFrame:

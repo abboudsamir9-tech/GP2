@@ -15,6 +15,7 @@ from typing import Any, Protocol, TypeVar
 import numpy as np
 
 from asl_stereo.contracts import TimestampedFrame
+from asl_stereo.contracts.frames import frame_is_fresh
 
 LOGGER = logging.getLogger(__name__)
 
@@ -154,6 +155,7 @@ class CameraWorker:
         self._startup_error: BaseException | None = None
         self._startup_deadline = 0.0
         self._frame_index = 0
+        self._session = 0
         self._capture_failures = 0
         self._backpressure_drops = 0
         self._actual_fps: float | None = None
@@ -174,6 +176,8 @@ class CameraWorker:
                 raise RuntimeError(f"camera {self.camera_id!r} is still stopping")
             if self.is_running:
                 return
+            self._clear_frames()
+            self._session += 1
             self._stop_event.clear()
             self._ready_event.clear()
             self._startup_error = None
@@ -297,6 +301,7 @@ class CameraWorker:
 
             while not self._stop_event.is_set():
                 read_started = time.perf_counter()
+                read_started_ns = self._monotonic_ns()
                 ok, raw_frame = capture.read()
                 self._capture_read_ms = (time.perf_counter() - read_started) * 1000.0
                 if self._stop_event.is_set():
@@ -317,13 +322,16 @@ class CameraWorker:
                     timestamp_ns=timestamp_ns,
                     frame_buffer=raw_frame,
                     health_meta={
+                        "read_started_ns": read_started_ns,
+                        "camera_session": self._session,
                         "capture_failures": self._capture_failures,
                         "backpressure_drops": self._backpressure_drops,
                         "capture_read_ms": self._capture_read_ms,
                     },
                 )
                 self._frame_index += 1
-                self._publish_latest(record)
+                if frame_is_fresh(record, self._monotonic_ns()):
+                    self._publish_latest(record)
         except BaseException as error:
             self._startup_error = error
             self._ready_event.set()
@@ -356,17 +364,27 @@ class CameraWorker:
         """Return one available frame; the default call never blocks."""
         if timeout < 0:
             raise ValueError("timeout must be non-negative")
-        try:
-            if timeout == 0:
-                return self._frames.get_nowait()
-            return self._frames.get(timeout=timeout)
-        except queue.Empty:
-            return None
+        deadline = time.monotonic() + timeout
+        while self.is_running:
+            try:
+                frame = self._frames.get(timeout=max(0.0, deadline - time.monotonic()))
+            except queue.Empty:
+                return None
+            if (self.is_running and frame.health_meta.get("camera_session") == self._session
+                    and frame_is_fresh(frame, self._monotonic_ns())):
+                return frame
+            if time.monotonic() >= deadline:
+                break
+        return None
 
     def peek_latest_frame(self) -> TimestampedFrame | None:
         """Return the current RAM-only frame without draining the vision queue."""
         with self._latest_lock:
-            return self._latest_frame
+            frame = self._latest_frame
+            return frame if (
+                self.is_running and frame_is_fresh(frame, self._monotonic_ns())
+                and frame.health_meta.get("camera_session") == self._session
+            ) else None
 
     def _release_capture_once(self, capture: VideoCaptureLike) -> None:
         """Claim the native handle before releasing, avoiding concurrent double release."""
@@ -424,6 +442,10 @@ class CameraWorker:
             self._thread = None
             self._release_thread = None
             self._released_capture = None
+            self._clear_frames()
+
+    def _clear_frames(self) -> None:
+        """Discard both caches while no previous producer can publish."""
         with self._latest_lock:
             self._latest_frame = None
             self._capture_timestamps_ns.clear()

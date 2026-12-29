@@ -36,6 +36,7 @@ from PyQt5.QtWidgets import (
 
 from asl_stereo.capture import CameraWorker, DropReason, Synchronizer, SyncWatchdog
 from asl_stereo.contracts import TimestampedFrame
+from asl_stereo.contracts.frames import FRAME_FRESHNESS_NS, frame_is_fresh, frame_origin_ns
 from asl_stereo.landmarks import PoseHandsExtractor, draw_asl_overlay
 from asl_stereo.models import InferenceEngine, SignSequenceClassifier
 from asl_stereo.models.checkpoint import ModelArtifactError, load_class_map
@@ -62,7 +63,8 @@ CAMERA_FPS = 60.0
 CAMERA_TIMEOUT_S = 5.0
 SYNC_STALE_MS = 500
 PAIR_FALLBACK_S = 3.0
-PREVIEW_STALE_S = 1.0
+PREVIEW_STALE_S = FRAME_FRESHNESS_NS / 1e9
+SIDE_RETRY_S = 1.0
 GUI_MIN_CONFIDENCE = 0.35
 DISPLAY_INTERVAL_S = 1.0 / 60.0
 SHUTDOWN_TIMEOUT_S = 6.0
@@ -70,6 +72,18 @@ SHUTDOWN_FAILURE = (
     "Shutdown failed: camera or vision cleanup incomplete. "
     "Start disabled. Press Stop or close again to check for release."
 )
+
+def _valid_bgr(image: np.ndarray) -> bool:
+    return (
+        isinstance(image, np.ndarray) and image.dtype == np.uint8 and image.ndim == 3
+        and image.shape[2] == 3 and image.size > 0
+    )
+
+
+def _fresh_bgr(
+    frame: TimestampedFrame | None, now_ns: int, max_age_ns: int = FRAME_FRESHNESS_NS,
+) -> bool:
+    return frame_is_fresh(frame, now_ns, max_age_ns) and _valid_bgr(frame.frame_buffer)
 
 
 @dataclass(slots=True)
@@ -96,12 +110,15 @@ class PipelineWorker(QThread):
         calibration: StereoCalibration | None = None,
         camera_factory: Callable[..., CameraWorker] = CameraWorker,
         extractor_factory: Callable[..., PoseHandsExtractor] = PoseHandsExtractor,
+        monotonic_ns: Callable[[], int] = time.monotonic_ns,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.settings = replace(settings)
         self.inference_engine = inference_engine
         self.calibration = calibration  # Load disk calibration after front-camera discovery.
+        self._provided_calibration = calibration
+        self._monotonic_ns = monotonic_ns
         self._fallback_reason = ""
         self._last_sync_state: str | None = None
         self._camera_factory = camera_factory
@@ -110,8 +127,12 @@ class PipelineWorker(QThread):
         self._resource_lock = threading.RLock()
         self.shutdown_deadline: float | None = None
         self._pending_vision: threading.Thread | None = None
+        self._recovery_thread: threading.Thread | None = None
         self._front_camera: CameraWorker | None = None
         self._side_camera: CameraWorker | None = None
+        self._recognition_side: CameraWorker | None = None
+        self._side_generation = 0
+        self._side_initial_frame: TimestampedFrame | None = None
         self._side_preview_stale = False
         # Retain handles even while start() is negotiating a device, or after
         # a failed stop, until cleanup actually succeeds.
@@ -120,14 +141,21 @@ class PipelineWorker(QThread):
         self._confidence_threshold = max(settings.confidence_threshold, GUI_MIN_CONFIDENCE)
         self._frame_mailbox_lock = threading.Lock()
         self._latest_frames: tuple[np.ndarray, np.ndarray] | None = None
+        self._latest_preview_sources: tuple[CameraWorker | None, CameraWorker | None] | None = None
+        self._latest_preview_deadlines: tuple[int | None, int | None] = (None, None)
+        self._uses_preview_mailbox = False
         self._frame_signal_pending = False
         self._overlay_lock = threading.Lock()
         self._front_overlay_results: Any = None
         self._side_overlay_results: Any = None
+        self._front_overlay_deadline = 0
+        self._side_overlay_deadline = 0
+        self._side_overlay_camera: CameraWorker | None = None
         self._extraction_times: deque[float] = deque(maxlen=45)
         self._extraction_fps = 0.0
         self._last_telemetry_at = 0.0
         self._last_gesture_state: str | None = None
+        self._last_side_available: bool | None = None
         self._last_console_at = 0.0
         self._last_confirmed_confidence = 0.0
         self._last_inference_latency_ms = 0.0
@@ -140,17 +168,44 @@ class PipelineWorker(QThread):
 
     def consume_latest_frames(self) -> tuple[np.ndarray, np.ndarray] | None:
         """Consume the coalesced newest UI frame pair and acknowledge delivery."""
+        preview = self.consume_preview()
+        return preview[0] if preview is not None else None
+
+    def consume_preview(self):
+        """Deliver a bounded mailbox with capture deadlines and source identities."""
         with self._frame_mailbox_lock:
             frames = self._latest_frames
+            sources = self._latest_preview_sources
+            deadlines = self._latest_preview_deadlines
             self._latest_frames = None
+            self._latest_preview_sources = None
+            self._latest_preview_deadlines = (None, None)
             self._frame_signal_pending = False
-            return frames
+        if frames is None:
+            return None
+        if sources is not None:
+            now_ns = self._monotonic_ns()
+            with self._resource_lock:
+                current = (self._front_camera, self._side_camera)
+            empty = np.empty((0, 0, 3), dtype=np.uint8)
+            frames = tuple(
+                frame if source is active and source is not None and source.is_running
+                and deadline is not None and now_ns < deadline else empty
+                for frame, source, active, deadline in zip(frames, sources, current, deadlines)
+            )
+        return frames, deadlines, sources is not None
 
-    def _publish_frames(self, front: np.ndarray, side: np.ndarray) -> None:
+    def _publish_frames(
+        self, front: np.ndarray, side: np.ndarray, *, sources=None, deadlines=(None, None)
+    ) -> None:
         """Keep at most one pending Qt frame event and one latest frame pair."""
         should_emit = False
         with self._frame_mailbox_lock:
             self._latest_frames = (front, side)
+            self._latest_preview_sources = sources
+            self._latest_preview_deadlines = deadlines
+            if sources is not None:
+                self._uses_preview_mailbox = True
             if not self._frame_signal_pending:
                 self._frame_signal_pending = True
                 should_emit = True
@@ -177,6 +232,9 @@ class PipelineWorker(QThread):
     def _open_camera(
         self, index: int, camera_id: str
     ) -> tuple[CameraWorker, TimestampedFrame]:
+        with self._resource_lock:
+            if any(getattr(item, "camera_id", None) == camera_id for item in self._owned_cameras):
+                raise RuntimeError(f"Previous {camera_id} camera cleanup is incomplete")
         camera = self._camera_factory(
             index,
             camera_id=camera_id,
@@ -184,6 +242,8 @@ class PipelineWorker(QThread):
             target_fps=CAMERA_FPS,
         )
         with self._resource_lock:
+            if self._stop_event.is_set():
+                raise RuntimeError("camera startup cancelled")
             self._owned_cameras.append(camera)
         try:
             if self._stop_event.is_set():
@@ -192,14 +252,21 @@ class PipelineWorker(QThread):
             if self._stop_event.is_set():
                 camera.request_stop()
                 raise RuntimeError("camera startup cancelled")
-            first_frame = camera.get_frame(timeout=1.5)
-            if (
-                first_frame is None
-                or first_frame.frame_buffer.size == 0
-                or first_frame.frame_buffer.ndim != 3
-                or first_frame.frame_buffer.shape[2] != 3
-            ):
-                raise RuntimeError("no non-empty BGR frame after warmup")
+            deadline = time.monotonic() + 1.5
+            first_frame = None
+            while not self._stop_event.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                candidate = camera.get_frame(timeout=min(remaining, 0.1))
+                if _fresh_bgr(candidate, self._monotonic_ns()):
+                    first_frame = candidate
+                    break
+                if not camera.is_running:
+                    break
+                self._stop_event.wait(0.001)
+            if first_frame is None:
+                raise RuntimeError("no fresh non-empty BGR frame after warmup")
             if not camera.is_running:
                 raise RuntimeError(f"capture stopped: {camera.last_error!r}")
             achieved_fps = camera.actual_fps
@@ -216,6 +283,9 @@ class PipelineWorker(QThread):
                     camera.stop()
                 except Exception:
                     LOGGER.debug("Camera cleanup failed", exc_info=True)
+                else:
+                    with self._resource_lock:
+                        self._owned_cameras.remove(camera)
             raise
 
     def _load_default_engine(self) -> None:
@@ -250,17 +320,32 @@ class PipelineWorker(QThread):
             return
         raise RuntimeError("No usable model artifact. " + "; ".join(failures)) from last_error
 
-    def _single_camera(self, reason: str, *, keep_preview: bool = False) -> None:
-        self._fallback_reason = reason
+    def _single_camera(
+        self, reason: str, *, keep_preview: bool = False,
+        expected_camera: CameraWorker | None = None,
+    ) -> bool:
         with self._resource_lock:
+            if expected_camera is not None and (
+                self._side_camera is not None and self._side_camera is not expected_camera
+            ):
+                return False
+            self._fallback_reason = reason
             if not keep_preview:
                 self._side_camera = None
+                self._recognition_side = None
+                self._side_initial_frame = None
         if self.settings.stereo_enabled:
             LOGGER.warning("Single-camera fallback: %s", reason)
         self.telemetry_ready.emit({
             "single_camera": True, "side_preview_available": keep_preview,
             "fallback_reason": reason, "confidence": self._last_confirmed_confidence,
         })
+        return True
+
+    def _lose_side(self, camera: CameraWorker, reason: str, *, keep_preview: bool = False) -> None:
+        if self._single_camera(reason, keep_preview=keep_preview, expected_camera=camera):
+            if not keep_preview:
+                camera.request_stop()
 
     def _open_side_camera(
         self, front_index: int, front: TimestampedFrame
@@ -278,16 +363,14 @@ class PipelineWorker(QThread):
         except Exception as error:
             self._single_camera(f"Side camera {side_index} unavailable: {error}")
             return None, None
-        with self._resource_lock:
-            self._side_camera = camera
-
         size = front.frame_buffer.shape[1::-1]
+        calibration = self._provided_calibration
         reason = ""
         if frame.frame_buffer.shape[1::-1] != size:
             reason = f"Side camera {side_index} resolution differs from front camera"
-        elif self.calibration is None:
+        elif calibration is None:
             try:
-                self.calibration = StereoCalibration.for_camera_pair(
+                calibration = StereoCalibration.for_camera_pair(
                     PROJECT_ROOT / "configs" / "calibration_params.json",
                     (front_index, side_index), size,
                 )
@@ -295,12 +378,66 @@ class PipelineWorker(QThread):
                 reason = "Stereo calibration unavailable: calibration_params.json missing"
             except (OSError, ValueError, TypeError, OverflowError, np.linalg.LinAlgError) as error:
                 reason = f"Invalid stereo calibration: {error}"
-        if not reason and not self.calibration.available:
+        if not reason and not calibration.available:
             reason = "Stereo calibration unavailable"
+        with self._resource_lock:
+            if self._stop_event.is_set():
+                return None, None
+            self.calibration = calibration
+            self._side_camera = camera
+            self._side_generation += 1
+            self._recognition_side = None if reason else camera
+            self._side_initial_frame = None if reason else frame
+            self._side_preview_stale = False
         if reason:
             self._single_camera(reason, keep_preview=True)
             return None, None
         return camera, frame
+
+    def _recover_side_camera(self, front_index: int, first_front: TimestampedFrame) -> None:
+        """Retry one side handle at a time without blocking primary recognition."""
+        last_live_at = time.monotonic()
+        previous = None
+        while not self._stop_event.wait(SIDE_RETRY_S):
+            with self._resource_lock:
+                camera = self._side_camera
+                front = self._front_camera
+            now = time.monotonic()
+            if camera is not previous:
+                last_live_at = now
+                previous = camera
+            if camera is not None:
+                if camera.is_running and _fresh_bgr(
+                    camera.peek_latest_frame(), self._monotonic_ns()
+                ):
+                    last_live_at = now
+                    continue
+                if camera.is_running and now - last_live_at < PAIR_FALLBACK_S:
+                    continue
+                with self._resource_lock:
+                    if self._side_camera is camera:
+                        self._side_camera = None
+                        self._recognition_side = None
+                        self._side_initial_frame = None
+                        self._fallback_reason = (
+                            f"Side camera {self.settings.side_camera_index} stopped delivering frames"
+                        )
+            # Retry only after every earlier side handle is fully released.
+            with self._resource_lock:
+                retired = [item for item in self._owned_cameras if item is not front]
+            for item in retired:
+                try:
+                    item.stop()
+                except Exception:
+                    LOGGER.debug("Side camera cleanup pending", exc_info=True)
+                    break
+                with self._resource_lock:
+                    self._owned_cameras.remove(item)
+            else:
+                if self._stop_event.is_set():
+                    return
+                current_front = front.peek_latest_frame() if front is not None else None
+                self._open_side_camera(front_index, current_front or first_front)
 
     def run(self) -> None:
         front_camera: CameraWorker | None = None
@@ -338,6 +475,8 @@ class PipelineWorker(QThread):
                 self._front_camera = front_camera
 
             side_camera, first_side = self._open_side_camera(selected_front, first_front)
+            with self._resource_lock:
+                self._side_initial_frame = None  # Passed directly to the initial vision loop.
 
             if self._stop_event.is_set():
                 return
@@ -349,6 +488,12 @@ class PipelineWorker(QThread):
                 daemon=True,
             )
             vision_thread.start()
+            if self.settings.stereo_enabled and self.settings.side_camera_index != selected_front:
+                self._recovery_thread = threading.Thread(
+                    target=self._recover_side_camera, args=(selected_front, first_front),
+                    name="asl-side-recovery", daemon=True,
+                )
+                self._recovery_thread.start()
             self._display_loop(front_camera)
         except Exception as error:
             if not self._stop_event.is_set():
@@ -365,6 +510,8 @@ class PipelineWorker(QThread):
             return False
         if self._pending_vision is not None and self._pending_vision.is_alive():
             return False
+        if self._recovery_thread is not None and self._recovery_thread.is_alive():
+            return False
         return all(
             isinstance(camera, CameraWorker) and camera.shutdown_complete
             for camera in self._owned_cameras
@@ -373,11 +520,8 @@ class PipelineWorker(QThread):
     def _shutdown_resources(self, vision_thread: threading.Thread | None) -> None:
         """Join once off the UI thread. Retain unfinished children on failure."""
         self.stop()
-        with self._resource_lock:
-            pending_cameras = list(self._owned_cameras)
         deadline = self.shutdown_deadline
         assert deadline is not None
-
         def stop_camera(camera, timeout: float) -> bool:
             try:
                 if isinstance(camera, CameraWorker):
@@ -389,25 +533,45 @@ class PipelineWorker(QThread):
                 LOGGER.debug("Camera shutdown pending: %s", error, exc_info=True)
                 return False
 
-        pending_cameras = [camera for camera in pending_cameras if not stop_camera(
-            camera, max(0.0, deadline - time.monotonic()),
-        )]
+        # The recovery thread only opens/stops side handles. Give the primary
+        # its release opportunity even if a native side open is still blocked.
+        with self._resource_lock:
+            front = self._front_camera
+        if front is not None and stop_camera(front, max(0.0, deadline - time.monotonic())):
+            with self._resource_lock:
+                self._owned_cameras.remove(front)
+        if self._recovery_thread is not None:
+            self._recovery_thread.join(max(0.0, deadline - time.monotonic()))
+        recovery_pending = self._recovery_thread is not None and self._recovery_thread.is_alive()
+        with self._resource_lock:
+            pending_cameras = [
+                camera for camera in self._owned_cameras
+                if camera is not front and not recovery_pending
+            ]
+        for camera in pending_cameras:
+            if stop_camera(camera, max(0.0, deadline - time.monotonic())):
+                with self._resource_lock:
+                    self._owned_cameras.remove(camera)
         if vision_thread is not None:
             vision_thread.join(max(0.0, deadline - time.monotonic()))
         self._pending_vision = vision_thread if vision_thread and vision_thread.is_alive() else None
         with self._resource_lock:
             self._front_camera = None
             self._side_camera = None
-            self._owned_cameras = pending_cameras
-        if pending_cameras or self._pending_vision is not None:
+            self._recognition_side = None
+            self._side_initial_frame = None
+        if self._owned_cameras or self._pending_vision is not None or recovery_pending:
             LOGGER.error("Shutdown failed: camera or vision cleanup incomplete")
             self.error_occurred.emit(SHUTDOWN_FAILURE)
         with self._frame_mailbox_lock:
             self._latest_frames = None
+            self._latest_preview_sources = None
+            self._latest_preview_deadlines = (None, None)
             self._frame_signal_pending = False
         with self._overlay_lock:
             self._front_overlay_results = None
             self._side_overlay_results = None
+            self._side_overlay_camera = None
 
     def _vision_loop(
         self,
@@ -421,7 +585,9 @@ class PipelineWorker(QThread):
         try:
             front_extractor = self._extractor_factory()
             side_extractor = self._extractor_factory() if side_camera is not None else None
-            synchronizer = Synchronizer(front_camera_id="front", side_camera_id="side")
+            synchronizer = Synchronizer(
+                front_camera_id="front", side_camera_id="side", monotonic_ns=self._monotonic_ns,
+            )
             watchdog = SyncWatchdog(purge_callback=synchronizer.purge)
             matcher = StereoMatcher(self.calibration, fallback_scope="frame")
             preprocessor = PreprocessingPipeline()
@@ -432,30 +598,64 @@ class PipelineWorker(QThread):
             last_pair_time = last_front_time
             last_side_time = last_front_time
             previous_sync_rejects = 0
+            recovery_candidate = None
 
             while not self._stop_event.is_set():
                 if not front_camera.is_running:
                     raise RuntimeError(f"front camera stopped: {front_camera.last_error!r}")
-                if side_camera is not None and not side_camera.is_running:
-                    self._single_camera(f"Side camera {self.settings.side_camera_index} stopped")
+                with self._resource_lock:
+                    current_side = self._side_camera
+                    candidate = self._recognition_side
+                if side_camera is not None and (
+                    not side_camera.is_running or not self._side_is_current(side_camera)
+                ):
+                    self._lose_side(side_camera, f"Side camera {self.settings.side_camera_index} stopped")
                     side_camera = None
+                    first_side = None
                     if side_extractor is not None:
                         side_extractor.close()
                         side_extractor = None
                     synchronizer.purge()
                     segmenter.reset()
                 if side_camera is None:
-                    with self._resource_lock:
-                        preview_camera = self._side_camera
-                    if preview_camera is not None and not preview_camera.is_running:
-                        self._single_camera(f"Side camera {self.settings.side_camera_index} stopped")
-                    front_frame = first_front or front_camera.get_frame(timeout=0.01)
+                    if current_side is not None and not current_side.is_running:
+                        self._lose_side(current_side, f"Side camera {self.settings.side_camera_index} stopped")
+                    front_frame = self._take_fresh_frame(front_camera, first_front)
                     first_front = None
                     if front_frame is None:
                         if time.monotonic() - last_front_time > CAMERA_TIMEOUT_S:
                             raise RuntimeError("front camera stopped delivering frames")
                         continue
                     last_front_time = time.monotonic()
+                    if candidate is not recovery_candidate:
+                        synchronizer.purge()
+                        recovery_candidate = candidate
+                    if candidate is not None and candidate.is_running:
+                        pair = synchronizer.add_front(front_frame)
+                        with self._resource_lock:
+                            recovered = None
+                            if candidate is self._recognition_side:
+                                recovered = self._side_initial_frame
+                                self._side_initial_frame = None
+                        recovered = self._take_fresh_frame(candidate, recovered, timeout=0.0)
+                        if recovered is not None:
+                            pair = synchronizer.add_side(recovered) or pair
+                        if pair is not None and self._pair_fresh(pair):
+                            with self._resource_lock:
+                                eligible = candidate is self._recognition_side
+                                calibration = self.calibration
+                            if eligible:
+                                side_camera = candidate
+                                side_extractor = self._extractor_factory()
+                                matcher = StereoMatcher(calibration, fallback_scope="frame")
+                                segmenter.reset()
+                                last_pair_time = last_side_time = time.monotonic()
+                                self._process_pair(
+                                    pair, front_extractor, side_extractor, matcher, preprocessor,
+                                    segmenter, watchdog, frame_count, fps_started, side_camera,
+                                )
+                                frame_count += 1
+                                continue
                     self._process_single_frame(
                         front_frame, front_extractor, preprocessor,
                         segmenter, frame_count, fps_started,
@@ -464,14 +664,14 @@ class PipelineWorker(QThread):
                     continue
 
                 pairs = []
-                front_frame = first_front or front_camera.get_frame(timeout=0.01)
+                front_frame = self._take_fresh_frame(front_camera, first_front)
                 first_front = None
                 if front_frame is not None:
                     last_front_time = time.monotonic()
                     pair = synchronizer.add_front(front_frame)
                     if pair is not None:
                         pairs.append(pair)
-                side_frame = first_side or side_camera.get_frame(timeout=0.01)
+                side_frame = self._take_fresh_frame(side_camera, first_side)
                 first_side = None
                 if side_frame is not None:
                     last_side_time = time.monotonic()
@@ -484,14 +684,17 @@ class PipelineWorker(QThread):
                     watchdog.record_frame(DropReason.SYNC_REJECT)
                 previous_sync_rejects = synchronizer.sync_rejects
 
+                pairs = [pair for pair in pairs if self._pair_fresh(pair)]
                 for pair in pairs:
+                    if not self._pair_fresh(pair) or not self._side_is_current(side_camera):
+                        continue
                     last_pair_time = time.monotonic()
                     watchdog.record_frame()
                     watchdog.next_pair_index()
                     self._process_pair(
                         pair, front_extractor, side_extractor, matcher,
                         preprocessor, segmenter, watchdog,
-                        frame_count, fps_started,
+                        frame_count, fps_started, side_camera,
                     )
                     frame_count += 1
 
@@ -510,9 +713,7 @@ class PipelineWorker(QThread):
                             else f"No synchronized pairs for {PAIR_FALLBACK_S:g} seconds"
                         )
                         keep_preview = now - last_side_time < PAIR_FALLBACK_S
-                        self._single_camera(reason, keep_preview=keep_preview)
-                        if not keep_preview:
-                            side_camera.request_stop()
+                        self._lose_side(side_camera, reason, keep_preview=keep_preview)
                         side_camera = None
                         if side_extractor is not None:
                             side_extractor.close()
@@ -537,10 +738,14 @@ class PipelineWorker(QThread):
                 if extractor is not None:
                     extractor.close()
 
+    def _take_fresh_frame(
+        self, camera: CameraWorker, first: TimestampedFrame | None, *, timeout: float = 0.01,
+    ) -> TimestampedFrame | None:
+        record = first if _fresh_bgr(first, self._monotonic_ns()) else camera.get_frame(timeout=timeout)
+        return record if camera.is_running and _fresh_bgr(record, self._monotonic_ns()) else None
+
     def _display_loop(self, front_camera: CameraWorker) -> None:
         next_display_at = time.perf_counter()
-        last_front_index = last_side_index = -1
-        last_front_at = last_side_at = time.monotonic()
         last_published = None
         empty = np.empty((0, 0, 3), dtype=np.uint8)
         while not self._stop_event.is_set() and not self.isInterruptionRequested():
@@ -548,39 +753,59 @@ class PipelineWorker(QThread):
             if now < next_display_at and self._stop_event.wait(next_display_at - now):
                 break
             next_display_at = max(next_display_at + DISPLAY_INTERVAL_S, time.perf_counter())
-            now = time.monotonic()
             front = front_camera.peek_latest_frame()
             with self._resource_lock:
                 side_camera = self._side_camera
             side = side_camera.peek_latest_frame() if side_camera is not None else None
-            if front is not None and front.frame_index != last_front_index:
-                last_front_index = front.frame_index
-                last_front_at = now
-            if side is not None and side.frame_index != last_side_index:
-                last_side_index = side.frame_index
-                last_side_at = now
-            # A cached frame is not a live preview once capture stops or stalls.
-            if (not getattr(front_camera, "is_running", True)
-                    or now - last_front_at >= PREVIEW_STALE_S):
+            now_ns = self._monotonic_ns()
+            max_age_ns = int(PREVIEW_STALE_S * 1e9)
+            if not getattr(front_camera, "is_running", True) or not _fresh_bgr(
+                front, now_ns, max_age_ns
+            ):
                 front = None
-            # A driver can keep running after its last successful read.
-            # Propagate that loss to the preview-only layout until frames resume.
-            stale = now - last_side_at >= PREVIEW_STALE_S
-            with self._resource_lock:
-                self._side_preview_stale = stale
-            if side_camera is None or not side_camera.is_running or stale:
+            if side_camera is None or not side_camera.is_running or not _fresh_bgr(
+                side, now_ns, max_age_ns
+            ):
                 side = None
-            indexes = (front.frame_index if front is not None else -1,
-                       side.frame_index if side is not None else -1)
+            with self._resource_lock:
+                if side_camera is not self._side_camera:
+                    continue
+                self._side_preview_stale = side is None
+                side_generation = self._side_generation
+            with self._overlay_lock:
+                front_results = self._front_overlay_results if now_ns < self._front_overlay_deadline else None
+                side_results = (
+                    self._side_overlay_results if now_ns < self._side_overlay_deadline
+                    and side_camera is self._side_overlay_camera else None
+                )
+            indexes = (
+                (id(front_camera), front.frame_index, front.timestamp_ns) if front is not None else None,
+                (side_generation, side.frame_index, side.timestamp_ns) if side is not None else None,
+                id(front_results) if front is not None else None,
+                id(side_results) if side is not None else None,
+            )
             if indexes == last_published:
                 continue
             last_published = indexes
-            with self._overlay_lock:
-                front_results = self._front_overlay_results
-                side_results = self._side_overlay_results
             front_view = empty if front is None else _preview_overlay(front.frame_buffer, front_results)
             side_view = empty if side is None else _preview_overlay(side.frame_buffer, side_results)
-            self._publish_frames(front_view, side_view)
+            self._publish_frames(
+                front_view, side_view, sources=(front_camera, side_camera),
+                deadlines=tuple(
+                    frame_origin_ns(frame) + max_age_ns if frame is not None else None
+                    for frame in (front, side)
+                ),
+            )
+
+    def _pair_fresh(self, pair) -> bool:
+        now_ns = self._monotonic_ns()
+        return _fresh_bgr(pair.front, now_ns) and _fresh_bgr(pair.side, now_ns)
+
+    def _side_is_current(self, camera: CameraWorker) -> bool:
+        with self._resource_lock:
+            return camera.is_running and (
+                self._front_camera is None or camera is self._recognition_side
+            )
 
     def _process_pair(
         self,
@@ -593,21 +818,39 @@ class PipelineWorker(QThread):
         watchdog: SyncWatchdog,
         frame_count: int,
         fps_started: float,
+        side_camera: CameraWorker | None = None,
     ) -> None:
+        if not self._pair_fresh(pair) or (
+            side_camera is not None and not self._side_is_current(side_camera)
+        ):
+            return
+        with self._resource_lock:
+            side_generation = self._side_generation
         front_landmarks = front_extractor.process(
             pair.front.frame_buffer,
             timestamp_ns=pair.front.timestamp_ns,
             frame_index=pair.front.frame_index,
         )
+        if not self._pair_fresh(pair) or (
+            side_camera is not None and not self._side_is_current(side_camera)
+        ):
+            return
         side_landmarks = side_extractor.process(
             pair.side.frame_buffer,
             timestamp_ns=pair.side.timestamp_ns,
             frame_index=pair.side.frame_index,
         )
+        if not self._pair_fresh(pair) or (
+            side_camera is not None and not self._side_is_current(side_camera)
+        ):
+            return
 
         with self._overlay_lock:
             self._front_overlay_results = front_extractor.last_results
             self._side_overlay_results = side_extractor.last_results
+            self._front_overlay_deadline = frame_origin_ns(pair.front) + FRAME_FRESHNESS_NS
+            self._side_overlay_deadline = frame_origin_ns(pair.side) + FRAME_FRESHNESS_NS
+            self._side_overlay_camera = side_camera
 
         front_pixels = _normalized_to_pixels(
             front_landmarks.coordinates, pair.front.frame_buffer.shape
@@ -620,6 +863,10 @@ class PipelineWorker(QThread):
             side_pixels,
             front_fallback=front_landmarks.coordinates,
         )
+        if not self._pair_fresh(pair) or (
+            side_camera is not None and not self._side_is_current(side_camera)
+        ):
+            return
         confidence = self._classify_gesture(
             segmenter.append(fused.coordinates),
             preprocessor,
@@ -633,6 +880,9 @@ class PipelineWorker(QThread):
             {
                 "fps": fps,
                 "sync_delta_ms": pair.delta_t_ns / 1_000_000.0,
+                "pair_deadline_ns": min(frame_origin_ns(pair.front), frame_origin_ns(pair.side))
+                + FRAME_FRESHNESS_NS,
+                "side_generation": side_generation if side_camera is not None else None,
                 "watchdog_drop_rate": watchdog.drop_rate,
                 "fusion_status": "Triangulated" if triangulated else "Fallback",
                 "mediapipe_tracking": tracking,
@@ -651,14 +901,20 @@ class PipelineWorker(QThread):
         frame_count: int,
         fps_started: float,
     ) -> None:
+        if not _fresh_bgr(frame, self._monotonic_ns()):
+            return
         landmarks = front_extractor.process(
             frame.frame_buffer,
             timestamp_ns=frame.timestamp_ns,
             frame_index=frame.frame_index,
         )
+        if not _fresh_bgr(frame, self._monotonic_ns()):
+            return
         with self._overlay_lock:
             self._front_overlay_results = front_extractor.last_results
+            self._front_overlay_deadline = frame_origin_ns(frame) + FRAME_FRESHNESS_NS
             self._side_overlay_results = None
+            self._side_overlay_camera = None
 
         confidence = self._classify_gesture(
             segmenter.append(landmarks.coordinates),
@@ -669,8 +925,9 @@ class PipelineWorker(QThread):
         with self._resource_lock:
             side_preview = self._side_camera
             stale = self._side_preview_stale and side_preview is not None
+            fallback_reason = self._fallback_reason
         reason = (f"Side camera {self.settings.side_camera_index} stopped delivering frames"
-                  if stale else self._fallback_reason)
+                  if stale else fallback_reason)
         self._publish_telemetry(
             {
                 "fps": fps,
@@ -709,11 +966,14 @@ class PipelineWorker(QThread):
                  "lost" if values.get("sync_lost") else "paired")
         # Preserve short waiting -> recording transitions between identical signs.
         gesture = values.get("gesture_state")
+        side_available = values.get("side_preview_available")
         if (state != self._last_sync_state or gesture != self._last_gesture_state
+                or side_available != self._last_side_available
                 or now - self._last_telemetry_at >= 0.2):
             self.telemetry_ready.emit(values)
             self._last_sync_state = state
             self._last_gesture_state = gesture
+            self._last_side_available = side_available
             self._last_telemetry_at = now
         if now - self._last_console_at >= 1.0:
             print(
@@ -918,6 +1178,15 @@ class MainWindow(QMainWindow):
         self._sync_timer.setSingleShot(True)
         self._sync_timer.setTimerType(Qt.PreciseTimer)
         self._sync_timer.timeout.connect(self._sync_expired)
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setTimerType(Qt.PreciseTimer)
+        self._preview_timer.timeout.connect(self._expire_previews)
+        self._preview_deadlines: tuple[int | None, int | None] = (None, None)
+        self._managed_preview = False
+        self._pending_side_frame: np.ndarray | None = None
+        self._pending_side_deadline = 0
+        self._camera_telemetry: dict[str, Any] = {}
         self.setWindowTitle("GP2ASL — Real-Time ASL Translator")
         area = self.screen().availableGeometry()
         self.resize(min(1280, area.width() - 40), min(820, area.height() - 72))
@@ -1202,28 +1471,54 @@ class MainWindow(QMainWindow):
     def _update_frames(self, front: np.ndarray, side: np.ndarray) -> None:
         if self.sender() is not None and self.sender() is not self.worker:
             return
-        if self.worker is not None:
-            latest = self.worker.consume_latest_frames()
-            if latest is not None:
-                front, side = latest
-        if self._stopping:
+        if self._stopping or (
+            self.sender() is not None and self.worker._stop_event.is_set()
+        ):
             return
-        if front.size:
+        managed_before = self._managed_preview
+        side_was_live = self.side_view.has_frame
+        if self.worker is not None:
+            preview = self.worker.consume_preview()
+            if preview is not None:
+                (front, side), self._preview_deadlines, self._managed_preview = preview
+            elif self.worker._uses_preview_mailbox:
+                return  # A delayed wakeup cannot bypass mailbox freshness validation.
+        if _valid_bgr(front):
             if not self.front_view.has_frame:
                 self._session_status("Running", ACTIVE)
                 _status(self.front_status, "Live", ACTIVE)
-            self.front_view.set_frame(front)
+            self.front_view.set_frame(
+                front, expires_at_ns=self._preview_deadlines[0] if self._managed_preview else None,
+                clock_ns=self.worker._monotonic_ns if self.worker is not None else time.monotonic_ns,
+            )
         else:
             self.front_view.reset_preview("No live camera signal")
             _status(self.front_status, "No signal", WARNING)
-        if self.settings.stereo_enabled and side.size and not self._single_view:
-            self.side_panel.show()
-            self.side_view.set_frame(side)
-            if self.side_status.text() == "Unavailable":
-                _status(self.side_status, "Live", ACTIVE)
-        elif self.settings.stereo_enabled and not side.size:
+        if self.settings.stereo_enabled and _valid_bgr(side):
+            if self._managed_preview or not self._single_view:
+                self.side_panel.show()
+                self.side_view.set_frame(
+                    side, expires_at_ns=self._preview_deadlines[1] if self._managed_preview else None,
+                    clock_ns=self.worker._monotonic_ns if self.worker is not None else time.monotonic_ns,
+                )
+                if self.side_status.text() in ("Unavailable", "Starting", "Stopped"):
+                    _status(self.side_status, "Live", ACTIVE)
+            else:
+                # A legacy array-only delivery can precede its availability event.
+                self._pending_side_frame = side
+                self._pending_side_deadline = time.monotonic_ns() + FRAME_FRESHNESS_NS
+        elif self.settings.stereo_enabled:
+            self._pending_side_frame = None
             self.side_view.reset_preview("No live camera signal")
             _status(self.side_status, "Unavailable", WARNING)
+        if self._managed_preview:
+            if not managed_before or side_was_live != self.side_view.has_frame:
+                self._update_camera_layout(self._camera_telemetry)
+            self._expire_previews()
+            if self.settings.stereo_enabled and (
+                not self.front_view.has_frame or not self.side_view.has_frame
+            ) and not self._camera_telemetry.get("single_camera"):
+                self._sync_expired()
         now = time.perf_counter()
         self._display_times.append(now)
         if len(self._display_times) > 1:
@@ -1234,11 +1529,45 @@ class MainWindow(QMainWindow):
             print(f"[GUI Display: {self._display_fps:.1f} FPS]", flush=True)
             self._last_display_log_at = now
 
+    def _expire_previews(self) -> None:
+        """Expire the currently painted pixels even if the producer or Qt stalls."""
+        if not self._managed_preview or self._stopping:
+            return
+        now_ns = self.worker._monotonic_ns() if self.worker is not None else time.monotonic_ns()
+        remaining = []
+        side_expired = False
+        front_expired = False
+        for index, (view, badge, deadline) in enumerate(zip(
+            (self.front_view, self.side_view), (self.front_status, self.side_status),
+            self._preview_deadlines,
+        )):
+            if not view.has_frame or deadline is None:
+                continue
+            if now_ns >= deadline:
+                view.reset_preview("No live camera signal")
+                _status(badge, "No signal" if index == 0 else "Unavailable", WARNING)
+                side_expired |= index == 1
+                front_expired |= index == 0
+            else:
+                remaining.append(deadline - now_ns)
+        if side_expired:
+            self._update_camera_layout(self._camera_telemetry)
+        if (side_expired or front_expired) and self.settings.stereo_enabled and not (
+            self._camera_telemetry.get("single_camera")
+        ):
+            self._sync_expired()
+        if remaining:
+            self._preview_timer.start(max(1, (min(remaining) + 999_999) // 1_000_000))
+        else:
+            self._preview_timer.stop()
+
     @pyqtSlot(str, float, float)
     def _handle_prediction(self, gloss: str, confidence: float, latency_ms: float) -> None:
         if self._stopping or self._close_requested:
             return  # A late inference must not overwrite the failure status.
         if self.sender() is not None and self.sender() is not self.worker:
+            return
+        if self.sender() is not None and self.worker._stop_event.is_set():
             return
         print(
             f"[GUI DEBUG] Received gloss signal: '{gloss}' "
@@ -1259,6 +1588,11 @@ class MainWindow(QMainWindow):
 
     def _reset_session(self, status: str) -> None:
         self._sync_timer.stop()
+        self._preview_timer.stop()
+        self._managed_preview = False
+        self._preview_deadlines = (None, None)
+        self._pending_side_frame = None
+        self._camera_telemetry = {}
         self.fallback_label.clear()
         self._place_fallback_notice(in_header=False, visible=False)
         self.fallback_label.setToolTip("")
@@ -1288,9 +1622,12 @@ class MainWindow(QMainWindow):
 
     def _sync_expired(self) -> None:
         # The vision thread may itself be stalled, so expire stale status in Qt.
+        if self._camera_telemetry.get("single_camera"):
+            return
         _status(self.sync_badge, "Desynced", WARNING)
         _status(self.fusion_badge, "Waiting for sync", WARNING)
-        _status(self.side_status, "Out of sync", WARNING)
+        if not self._managed_preview or self.side_view.has_frame:
+            _status(self.side_status, "Out of sync", WARNING)
 
     def _place_fallback_notice(self, *, in_header: bool, visible: bool) -> None:
         # Reuse the camera heading during one-camera fallback to save a row
@@ -1309,42 +1646,32 @@ class MainWindow(QMainWindow):
         self.fallback_label.setVisible(visible)
         self.front_view.set_fallback_background(in_header)
 
-    @pyqtSlot(dict)
-    def _update_telemetry(self, telemetry: dict[str, Any]) -> None:
-        if self._stopping or (self.sender() is not None and self.sender() is not self.worker):
-            return
-        gesture = telemetry.get("gesture_state")
-        self.ticker.observe_gesture(
-            idle=gesture == GestureState.WAITING.value,
-            recording=gesture == GestureState.RECORDING.value,
-        )
-        confidence = float(telemetry.get("confidence", self._last_confidence))
-        display = map_telemetry(telemetry, confidence=confidence)
+    def _update_camera_layout(self, telemetry: dict[str, Any]) -> bool:
+        """Reconcile fresh preview availability independently of recognition mode."""
         single = bool(telemetry.get("single_camera"))
-        hide_side = single and not telemetry.get("side_preview_available", False)
+        hide_side = (not self.side_view.has_frame if self._managed_preview else
+                     single and not telemetry.get("side_preview_available", False))
         if hide_side and not self._single_view:
             self.side_view.reset_preview("")
         self._single_view = hide_side
         show_side = self.settings.stereo_enabled and not hide_side
         if not show_side:
             self.side_panel.hide()
-        reason = display.fallback_reason
+        reason = str(telemetry.get("fallback_reason", ""))
         if not single:
             self.fallback_label.clear()
         self.fallback_label.setToolTip(reason)
-        unavailable = self.settings.stereo_enabled and hide_side and reason != "Stereo disabled"
+        unavailable = single and self.settings.stereo_enabled and hide_side and reason != "Stereo disabled"
         self._place_fallback_notice(
-            in_header=unavailable, visible=single and reason != "Stereo disabled"
+            in_header=unavailable, visible=unavailable or (single and reason != "Stereo disabled")
         )
         if show_side:
             self.side_panel.show()
-        self._sync_timer.stop()
-        if telemetry.get("sync_lost"):
-            self._sync_expired()
-            return
-        if display.sync_ok:
-            self._sync_timer.start(SYNC_STALE_MS)
-        if single:
+            if self._pending_side_frame is not None:
+                if time.monotonic_ns() < self._pending_side_deadline:
+                    self.side_view.set_frame(self._pending_side_frame)
+                self._pending_side_frame = None
+        if single or unavailable:
             disabled = reason == "Stereo disabled"
             message = reason or "Front camera only"
             if not hide_side:
@@ -1367,6 +1694,46 @@ class MainWindow(QMainWindow):
                 _status(self.side_status, "Stereo off" if disabled else "Unavailable", tone)
             elif self.side_view.has_frame:
                 _status(self.side_status, "Live · preview only", ACTIVE)
+        return hide_side
+
+    @pyqtSlot(dict)
+    def _update_telemetry(self, telemetry: dict[str, Any]) -> None:
+        if self._stopping or (self.sender() is not None and (
+            self.sender() is not self.worker or self.worker._stop_event.is_set()
+        )):
+            return
+        generation = telemetry.get("side_generation")
+        if generation is not None and self.worker is not None and self.worker._front_camera is not None:
+            with self.worker._resource_lock:
+                if (self.worker._recognition_side is None
+                        or generation != self.worker._side_generation):
+                    return
+        self._camera_telemetry = telemetry
+        gesture = telemetry.get("gesture_state")
+        self.ticker.observe_gesture(
+            idle=gesture == GestureState.WAITING.value,
+            recording=gesture == GestureState.RECORDING.value,
+        )
+        confidence = float(telemetry.get("confidence", self._last_confidence))
+        display = map_telemetry(telemetry, confidence=confidence)
+        single = bool(telemetry.get("single_camera"))
+        hide_side = self._update_camera_layout(telemetry)
+        self._sync_timer.stop()
+        now_ns = self.worker._monotonic_ns() if self.worker is not None else time.monotonic_ns()
+        pair_deadline = telemetry.get("pair_deadline_ns")
+        if (telemetry.get("sync_lost") or (self._managed_preview and not single and (
+                hide_side or not self.front_view.has_frame))
+                or (pair_deadline is not None and pair_deadline <= now_ns)):
+            self._sync_expired()
+            return
+        if display.sync_ok:
+            remaining_ms = SYNC_STALE_MS if pair_deadline is None else max(
+                1, (pair_deadline - now_ns + 999_999) // 1_000_000
+            )
+            self._sync_timer.start(min(SYNC_STALE_MS, remaining_ms))
+        if single:
+            disabled = display.fallback_reason == "Stereo disabled"
+            tone = MUTED if disabled else WARNING
             _status(self.sync_badge, "SINGLE-CAMERA", tone)
             _status(self.fusion_badge, "Off" if disabled else "Fallback", tone)
         else:

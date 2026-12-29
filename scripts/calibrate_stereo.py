@@ -246,6 +246,7 @@ def run_interactive(args: argparse.Namespace) -> int:
         front_camera_id="front",
         side_camera_id="side",
         tolerance_ns=round(args.sync_tolerance_ms * 1_000_000),
+        monotonic_ns=time.monotonic_ns,
     )
     latest_display: npt.NDArray[np.uint8] | None = None
     latest_corners: tuple[

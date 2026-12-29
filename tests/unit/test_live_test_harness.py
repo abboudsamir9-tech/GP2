@@ -19,7 +19,8 @@ def _record(index: int) -> TimestampedFrame:
     return TimestampedFrame(
         camera_id="front",
         frame_index=index,
-        timestamp_ns=1 + index * 16_000_000,
+        # Several synthetic reads can share one coarse Windows clock tick.
+        timestamp_ns=time.monotonic_ns() - 1_000_000 + index,
         frame_buffer=np.zeros((48, 64, 3), dtype=np.uint8),
         health_meta={},
     )

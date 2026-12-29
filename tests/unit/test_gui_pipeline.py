@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -129,7 +130,7 @@ def test_front_camera_discovery_accepts_camera_one_after_zero_fails(app) -> None
             return TimestampedFrame(
                 camera_id="front",
                 frame_index=0,
-                timestamp_ns=1,
+                timestamp_ns=time.monotonic_ns(),
                 frame_buffer=np.zeros((2, 2, 3), dtype=np.uint8),
                 health_meta={},
             )
@@ -176,7 +177,7 @@ def test_display_mode_opens_side_independent_of_calibration(
 
         def get_frame(self, *, timeout: float = 0.0) -> TimestampedFrame:
             return TimestampedFrame(
-                camera_id="front", frame_index=0, timestamp_ns=1,
+                camera_id="front", frame_index=0, timestamp_ns=time.monotonic_ns(),
                 frame_buffer=np.zeros((2, 2, 3), dtype=np.uint8), health_meta={},
             )
 
@@ -258,12 +259,12 @@ def test_display_loop_publishes_frames_without_vision_processing(app, monkeypatc
             return TimestampedFrame(
                 camera_id="front",
                 frame_index=self.index,
-                timestamp_ns=self.index,
+                timestamp_ns=time.monotonic_ns(),
                 frame_buffer=np.zeros((100, 100, 3), dtype=np.uint8),
                 health_meta={},
             )
 
-    def publish(front: np.ndarray, side: np.ndarray) -> None:
+    def publish(front: np.ndarray, side: np.ndarray, **metadata) -> None:
         published.append(front)
         if len(published) == 4:
             worker.stop()
@@ -380,7 +381,7 @@ def _run_frames(worker, extractor, segmenter, start: int, count: int) -> int:
         frame = TimestampedFrame(
             camera_id="front",
             frame_index=index,
-            timestamp_ns=index + 1,
+            timestamp_ns=time.monotonic_ns(),
             frame_buffer=np.zeros((100, 100, 3), dtype=np.uint8),
             health_meta={},
         )

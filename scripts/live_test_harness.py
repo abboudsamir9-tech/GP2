@@ -21,6 +21,7 @@ if str(SOURCE_ROOT) not in sys.path:
 from asl_stereo.artifact_io import reading
 from asl_stereo.capture import CameraWorker, Synchronizer  # noqa: E402
 from asl_stereo.contracts import LandmarkFrame, TimestampedFrame  # noqa: E402
+from asl_stereo.contracts.frames import frame_is_fresh  # noqa: E402
 from asl_stereo.landmarks import PoseHandsExtractor, draw_asl_overlay  # noqa: E402
 from asl_stereo.models import InferenceEngine, SignSequenceClassifier  # noqa: E402
 from asl_stereo.models.checkpoint import load_class_map  # noqa: E402
@@ -206,7 +207,7 @@ def _open_camera(
                 camera.start(timeout=5.0)
                 first = camera.get_frame(timeout=1.5)
                 if (
-                    first is None
+                    not frame_is_fresh(first, time.monotonic_ns())
                     or first.frame_buffer.size == 0
                     or first.frame_buffer.ndim != 3
                     or first.frame_buffer.shape[2] != 3
@@ -417,7 +418,7 @@ def _vision_loop(
                 align_features=bool(getattr(engine, "feature_alignment_enabled", False)),
             )
             matcher = StereoMatcher(calibration, fallback_scope="frame")
-            synchronizer = Synchronizer()
+            synchronizer = Synchronizer(monotonic_ns=time.monotonic_ns)
             last_frame_time = time.monotonic()
             last_pair_time = last_frame_time
             frame_count = 0
@@ -435,9 +436,11 @@ def _vision_loop(
                     buffer.reset()
 
                 if side is None:
-                    record = first_front or front.get_frame(timeout=0.01)
+                    record = first_front
                     first_front = None
-                    if record is None:
+                    if not frame_is_fresh(record, time.monotonic_ns()):
+                        record = front.get_frame(timeout=0.01)
+                    if not frame_is_fresh(record, time.monotonic_ns()):
                         if time.monotonic() - last_frame_time > NO_FRAME_TIMEOUT_S:
                             raise RuntimeError("front camera stopped delivering frames")
                         continue
@@ -447,6 +450,8 @@ def _vision_loop(
                         timestamp_ns=record.timestamp_ns,
                         frame_index=record.frame_index,
                     )
+                    if not frame_is_fresh(record, time.monotonic_ns()):
+                        continue
                     fps = meter.tick()
                     with state.lock:
                         state.front_landmarks = landmarks
@@ -467,31 +472,47 @@ def _vision_loop(
                     frame_count += 1
                     continue
 
-                front_record = first_front or front.get_frame(timeout=0.01)
-                side_record = first_side or side.get_frame(timeout=0.01)
+                front_record = (
+                    first_front if frame_is_fresh(first_front, time.monotonic_ns())
+                    else front.get_frame(timeout=0.01)
+                )
+                side_record = (
+                    first_side if frame_is_fresh(first_side, time.monotonic_ns())
+                    else side.get_frame(timeout=0.01)
+                )
                 first_front = None
                 first_side = None
                 pair = None
-                if front_record is not None:
+                if frame_is_fresh(front_record, time.monotonic_ns()):
                     last_frame_time = time.monotonic()
                     pair = synchronizer.add_front(front_record)
-                if side_record is not None:
+                if frame_is_fresh(side_record, time.monotonic_ns()):
                     side_pair = synchronizer.add_side(side_record)
                     if side_pair is not None:
                         pair = side_pair
-                if pair is not None:
+                if pair is not None and all(
+                    frame_is_fresh(record, time.monotonic_ns()) for record in (pair.front, pair.side)
+                ):
                     last_pair_time = time.monotonic()
                     front_landmarks = front_extractor.process(
                         pair.front.frame_buffer,
                         timestamp_ns=pair.front.timestamp_ns,
                         frame_index=pair.front.frame_index,
                     )
+                    if not all(
+                        frame_is_fresh(record, time.monotonic_ns()) for record in (pair.front, pair.side)
+                    ):
+                        continue
                     assert side_extractor is not None
                     side_landmarks = side_extractor.process(
                         pair.side.frame_buffer,
                         timestamp_ns=pair.side.timestamp_ns,
                         frame_index=pair.side.frame_index,
                     )
+                    if not all(
+                        frame_is_fresh(record, time.monotonic_ns()) for record in (pair.front, pair.side)
+                    ):
+                        continue
                     fps = meter.tick()
                     with state.lock:
                         state.front_landmarks = front_landmarks
@@ -510,6 +531,10 @@ def _vision_loop(
                             front_fallback=coordinates,
                         ).coordinates
                     fusion_ms = (time.perf_counter() - fusion_started) * 1000.0
+                    if not all(
+                        frame_is_fresh(record, time.monotonic_ns()) for record in (pair.front, pair.side)
+                    ):
+                        continue
                     norm_ms = _report_prediction(
                         front_landmarks, coordinates, fps=fps,
                         frame_count=frame_count, buffer=buffer,
@@ -568,6 +593,11 @@ def _display_loop(front: CameraWorker, state: LiveState, stop_event: threading.E
             last_confidence = state.last_confidence
             last_status = state.last_status
         side_record = side_camera.peek_latest_frame() if side_camera is not None else None
+        now_ns = time.monotonic_ns()
+        if not frame_is_fresh(front_record, now_ns):
+            front_record = None
+        if not frame_is_fresh(side_record, now_ns):
+            side_record = None
         capture_fps = front.capture_fps
         if front_record is not None:
             side_index = side_record.frame_index if side_record is not None else -1
@@ -603,6 +633,12 @@ def _display_loop(front: CameraWorker, state: LiveState, stop_event: threading.E
                         camera_name="SIDE", fps=side_camera.capture_fps,
                     )
                     cv2.imshow(WINDOW_TITLE, np.hstack((front_display, side_display)))
+        elif last_front_index != -1:
+            last_front_index = last_side_index = -1
+            blank = np.zeros((DISPLAY_RESOLUTION[1], DISPLAY_RESOLUTION[0], 3), dtype=np.uint8)
+            cv2.putText(blank, "No live camera signal", (12, 40),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+            cv2.imshow(WINDOW_TITLE, blank)
         if now - last_report_at >= 1.0:
             print(
                 f"[Capture: {capture_fps:.1f} FPS | "
