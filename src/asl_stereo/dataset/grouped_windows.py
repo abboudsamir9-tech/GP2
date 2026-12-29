@@ -14,6 +14,8 @@ import numpy.typing as npt
 import pandas as pd
 from sklearn.model_selection import StratifiedGroupKFold
 
+from asl_stereo.artifact_io import reading
+from asl_stereo.artifact_validation import compact_labels, compact_map, label_ids
 from asl_stereo.contracts import FEATURE_COUNT
 
 from .artifact_schema import check_dataset_format
@@ -38,6 +40,7 @@ def _normalize_gloss(value: str) -> str:
     return re.sub(r"[^A-Z0-9]", "", str(value).upper())
 
 
+@reading("path")
 def read_signer_metadata(path: str | Path) -> pd.DataFrame:
     """Standardize CSV aliases to video_id, gloss_label and signer_id.
 
@@ -96,6 +99,7 @@ class GroupedWindows:
     group_kind: str
 
 
+@reading("path", "metadata_csv")
 def load_grouped_windows(
     path: str | Path, *, metadata_csv: str | Path | None = None,
     class_map: Mapping[int, str] | None = None,
@@ -110,7 +114,8 @@ def load_grouped_windows(
                 f"HDF5 artifact lacks {missing}; regenerate it with preprocess_dataset.py"
             )
         features = np.asarray(artifact["features"], dtype=np.float32)
-        labels = np.asarray(artifact["labels"], dtype=np.int64)
+        class_map = compact_map(artifact, class_map)
+        labels = compact_labels(artifact, class_map)
         video_ids = np.asarray([
             normalize_video_id(value) for value in _decode_ids(artifact["video_ids"][:])
         ], dtype=str)
@@ -188,7 +193,7 @@ def split_grouped_windows(
     Seeds are retried using label counts only. Supplying a valid existing test
     group list retains that holdout for comparisons between training runs.
     """
-    y = np.asarray(labels, dtype=np.int64)
+    y = label_ids(labels)
     group_values = _decode_ids(groups)
     if (y.ndim != 1 or group_values.shape != y.shape or len(y) == 0
             or np.any(y < 0) or np.any(group_values == "")):

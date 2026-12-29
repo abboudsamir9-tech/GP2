@@ -13,9 +13,11 @@ import numpy.typing as npt
 import torch
 from torch import nn
 
+from asl_stereo.artifact_io import reading
 from asl_stereo.contracts import Prediction
 from asl_stereo.translation.confidence_filter import ConfidenceFilter
 
+from asl_stereo.artifact_validation import parse_json
 from .checkpoint import ModelArtifactError, load_class_map, load_model_weights
 
 
@@ -44,6 +46,7 @@ class InferenceEngine:
     MIN_CONFIDENCE = 0.65
     MIN_MARGIN = 0.15
 
+    @reading("class_map", "checkpoint_path")
     def __init__(
         self,
         model: nn.Module,
@@ -51,11 +54,15 @@ class InferenceEngine:
         *,
         checkpoint_path: str | Path | None = None,
         strict_weights: bool = True,
+        restore_only: bool = False,
     ) -> None:
+        self.restore_only = restore_only
         self.device = torch.device("cpu")
         self.feature_alignment_enabled = bool(getattr(model, "feature_alignment_enabled", False))
         self.class_map = load_class_map(class_map)
         self.model = model.to(self.device)
+        if checkpoint_path is None and getattr(model, "artifact_vocabulary", self.class_map) != self.class_map:
+            raise ValueError("Unverified or incompatible restored model vocabulary")
         if checkpoint_path is not None:
             self.model = self._load_artifact(
                 Path(checkpoint_path), strict_weights=strict_weights
@@ -117,7 +124,10 @@ class InferenceEngine:
 
     def _load_state_artifact(self, checkpoint_path: Path, *, strict_weights: bool) -> nn.Module:
         try:
-            load_model_weights(self.model, checkpoint_path, strict=strict_weights)
+            load_model_weights(
+                self.model, checkpoint_path, strict=strict_weights,
+                class_map=None if self.restore_only else self.class_map,
+            )
         except (OSError, RuntimeError, ValueError) as error:
             raise ModelArtifactError(
                 f"Restricted checkpoint load or validation failed "
@@ -129,12 +139,14 @@ class InferenceEngine:
         if not raw_metadata:
             raise ValueError("TorchScript artifact is missing metadata.json")
         try:
-            metadata = json.loads(raw_metadata)
+            metadata = parse_json(raw_metadata)
         except (json.JSONDecodeError, UnicodeDecodeError, TypeError) as exc:
             raise ValueError("TorchScript artifact metadata is invalid") from exc
         if not isinstance(metadata, dict):
             raise ValueError("TorchScript metadata must be a JSON object")
         try:
+            if any(type(metadata.get(key)) is not int for key in ("window_size", "feature_dim", "num_classes")):
+                raise ValueError("TorchScript metadata dimensions must be integers")
             window_size = int(metadata.get("window_size", -1))
             feature_dim = int(metadata.get("feature_dim", -1))
             num_classes = int(metadata.get("num_classes", -1))
@@ -147,15 +159,16 @@ class InferenceEngine:
         if num_classes != len(self.class_map):
             raise ValueError("class map size does not match TorchScript metadata")
         embedded_map = metadata.get("class_map")
-        if embedded_map is not None:
-            if not isinstance(embedded_map, (dict, list)):
-                raise ValueError("TorchScript class map must be an embedded object or list")
-            try:
-                normalized_map = load_class_map(embedded_map)
-            except (TypeError, ValueError, OverflowError) as error:
-                raise ValueError("TorchScript class map is invalid") from error
-            if normalized_map != self.class_map:
-                raise ValueError("class map does not match TorchScript metadata")
+        if embedded_map is None:
+            raise ValueError("TorchScript class map is missing")
+        if not isinstance(embedded_map, (dict, list)):
+            raise ValueError("TorchScript class map must be an embedded object or list")
+        try:
+            normalized_map = load_class_map(embedded_map)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError("TorchScript class map is invalid") from error
+        if normalized_map != self.class_map:
+            raise ValueError("class map does not match TorchScript metadata")
         alignment = metadata.get("feature_alignment", "none")
         if alignment not in ("none", "dominant_right_neutral_prefix_v1"):
             raise ValueError("unsupported feature alignment version")
@@ -164,6 +177,8 @@ class InferenceEngine:
     def predict(
         self, window: torch.Tensor | npt.NDArray[np.float32]
     ) -> InferenceResult:
+        if self.restore_only:
+            raise ValueError("Weights-only restoration does not establish a vocabulary for inference")
         tensor = self._prepare_window(window)
         started = time.perf_counter()
         with torch.no_grad():

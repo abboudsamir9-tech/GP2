@@ -33,7 +33,9 @@ in-memory transform. No raw frames are written and the HDF5 is never modified.
 
 Use the exact recorded membership: 26 training signers/102 videos, six
 validation signers/23 videos, and six test signers/23 videos. No split seed
-search occurs. Train/validation feature tensors load first. Select the first
+search occurs. Check the integer label vector and vocabulary across all rows
+before training. This integrity check includes held-out label IDs. Only training
+and validation feature tensors are loaded before selection. Select the first
 strictly best per-video validation Macro-F1 checkpoint, with no test-based
 selection or recall-coverage override. Maximum 60 epochs, minimum 30, patience
 20; five-epoch warmup plus cosine decay; training-only augmentation.
@@ -45,13 +47,20 @@ serving artifact once on test. Do not score FP32 separately on the same test.
 The test membership is unchanged but has been used in previous project trials;
 it is not a newly untouched final holdout.
 
-The run backs up serving artifacts and prior reports to a timestamped directory
-under `artifacts/training_history/`. The final evaluation report includes
+The run keeps candidates and progress in a timestamped experiment directory
+under `artifacts/training_history/`. The recorded membership is an input.
+The compact trainer validates the selected checkpoint and INT8 export, then
+publishes the offline weights, class map and reports together after evaluation.
+Previously valid outputs are retained on caught failures. Offline commands reject
+the active serving weights, class map and shared evaluation/benchmark reports as
+output destinations.
+The final evaluation report includes
 audits, before/after HDF5 SHA256, validation history, confusion matrix, per-class
-metrics and CPU latency. A completed or started aligned trial blocks an
-automatic repeated test evaluation.
+metrics and CPU latency. A separate per-report test-start record is written
+before test features are opened, and prevents automatically repeating the
+trial even after an interrupted test or failed publication.
 
 ```powershell
 venv311\Scripts\python.exe -m pytest tests/ -q
-venv311\Scripts\python.exe -u scripts/train_classifier.py
+venv311\Scripts\python.exe -u scripts/train_classifier.py --output-weights artifacts/my_run/best_model.pth
 ```

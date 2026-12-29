@@ -69,7 +69,7 @@ def test_the_two_layouts_have_different_default_paths() -> None:
 
 def test_experiment_outputs_never_default_to_the_deployed_files(capsys) -> None:
     assert preprocess_dataset.build_parser().parse_args([]).class_map_out is None
-    for parser in (train.build_parser(), optimize_model.build_parser()):
+    for parser in (train.build_parser(), optimize_model.build_parser(), train_classifier.build_parser()):
         with pytest.raises(SystemExit):
             parser.parse_args([])
     assert "required" in capsys.readouterr().err

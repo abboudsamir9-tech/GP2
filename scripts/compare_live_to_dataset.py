@@ -18,7 +18,6 @@ and written to ``live_vs_dataset_<SIGN>.txt``.
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 import time
 from dataclasses import dataclass
@@ -34,6 +33,8 @@ if str(SOURCE_ROOT) not in sys.path:
 
 import torch
 
+from asl_stereo.artifact_io import reading, staged_outputs
+from asl_stereo.artifact_validation import compact_labels, compact_map
 from asl_stereo.models.feature_alignment import align_feature_window
 
 try:
@@ -278,16 +279,14 @@ def find_dataset(path: Path | None) -> Path:
     )
 
 
+@reading("path")
 def load_dataset(path: Path) -> tuple[np.ndarray, np.ndarray, dict[int, str]]:
     import h5py
 
     with h5py.File(path, "r") as h5_file:
         features = np.asarray(h5_file["features"], dtype=np.float32)
-        labels = np.asarray(h5_file["labels"], dtype=np.int64)
-        raw_map = h5_file.attrs.get("class_map")
-    if raw_map is None:
-        raw_map = (PROJECT_ROOT / "configs" / "class_map.json").read_text(encoding="utf-8")
-    class_map = {int(key): str(value) for key, value in json.loads(raw_map).items()}
+        class_map = compact_map(h5_file)
+        labels = compact_labels(h5_file, class_map)
     return features, labels, class_map
 
 
@@ -431,7 +430,8 @@ def main(argv: list[str] | None = None, *, camera_factory=None, extractor_factor
     )
     print("\n" + report, flush=True)
     report_path = args.report or PROJECT_ROOT / f"live_vs_dataset_{sign.replace(' ', '_')}.txt"
-    report_path.write_text(report + "\n", encoding="utf-8")
+    with staged_outputs(report_path) as (stage,):
+        stage.write_text(report + "\n", encoding="utf-8")
     print(f"\nSaved: {report_path}", flush=True)
     return 0
 

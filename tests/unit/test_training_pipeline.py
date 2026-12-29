@@ -100,6 +100,7 @@ def test_structured_checkpoint_loads_through_inference_engine(tmp_path) -> None:
     engine = InferenceEngine(
         target,
         class_map_path,
+        restore_only=True,  # Legacy unbound fixture verifies tensor restoration only.
         checkpoint_path=checkpoint_path,
     )
     checkpoint = load_checkpoint(checkpoint_path)

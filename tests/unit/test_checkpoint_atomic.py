@@ -82,8 +82,8 @@ def test_replace_retries_transient_windows_sharing_violation(
             raise PermissionError(13, "sharing violation", None, 32)
         original_replace(source, destination)
 
-    monkeypatch.setattr("asl_stereo.models.checkpoint.os.replace", delayed_replace)
-    monkeypatch.setattr("asl_stereo.models.checkpoint.time.sleep", lambda _: None)
+    monkeypatch.setattr("asl_stereo.artifact_io.os.replace", delayed_replace)
+    monkeypatch.setattr("asl_stereo.artifact_io.time.sleep", lambda _: None)
 
     _save(torch.nn.Linear(138, 2), str(target))
 

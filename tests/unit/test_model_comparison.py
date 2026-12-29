@@ -55,6 +55,7 @@ def _comparison_fixture(tmp_path):
     features = np.random.default_rng(42).normal(size=(15, 45, 138)).astype(np.float32)
     labels = np.tile(np.arange(5), 3).astype(np.int64)
     with h5py.File(data, "w") as h5:
+        h5.attrs["class_map"] = json.dumps(["BYE", "HELLO", "NO", "THANK YOU", "YES"])
         h5["features"] = features
         h5["labels"] = labels
         h5.create_dataset("video_ids", data=videos, dtype=h5py.string_dtype())
@@ -112,7 +113,7 @@ def test_test_features_loaded_once_only_after_selection_is_saved(tmp_path, monke
         model = build_comparison_model(name, 5)
         checkpoint = output_dir / f"model_{name}.pth"
         save_training_checkpoint(model, checkpoint, num_classes=5, window_size=45, feature_dim=138,
-                                 epoch=1, best_val_acc=0.8, model_type=MODEL_SPECS[name]["architecture"])
+                                 epoch=1, best_val_acc=0.8, class_map=class_map, model_type=MODEL_SPECS[name]["architecture"])
         return {"name": name, "parameters": sum(p.numel() for p in model.parameters()),
                 "validation": {"macro_f1": {"A": 0.6, "B": 0.8, "C": 0.7}[name], "accuracy": 0.8},
                 "checkpoint": str(checkpoint), "checkpoint_sha256": module.sha256(checkpoint), "best_epoch": 1}

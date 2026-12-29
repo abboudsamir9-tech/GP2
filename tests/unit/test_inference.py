@@ -64,6 +64,7 @@ def test_inference_engine_loads_weights_only_checkpoint(tmp_path) -> None:
     engine = InferenceEngine(
         target,
         {0: "hello", 1: "help", 2: "thanks"},
+        restore_only=True,  # Legacy unbound fixture verifies tensor restoration only.
         checkpoint_path=checkpoint,
     )
 

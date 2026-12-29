@@ -17,6 +17,7 @@ SOURCE_ROOT = PROJECT_ROOT / "src"
 if str(SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(SOURCE_ROOT))
 
+from asl_stereo.artifact_io import reading, staged_outputs
 from asl_stereo.evaluation import (  # noqa: E402
     TrackingMetrics,
     joint_recovery_rate,
@@ -216,6 +217,7 @@ def extract_video_tracks(
     )
 
 
+@reading("path")
 def load_npz_tracks(
     path: Path, matcher: StereoMatcher
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, str | None]:
@@ -318,6 +320,7 @@ def format_summary_table(
     )
 
 
+@reading("model_path", "class_map_path")
 def _build_engine(model_path: Path, class_map_path: Path) -> InferenceEngine:
     class_map = load_class_map(class_map_path)
     placeholder = SignSequenceClassifier(num_classes=len(class_map))
@@ -349,7 +352,9 @@ def _decode_gloss(value: np.ndarray) -> str:
     if scalar.size != 1:
         raise ValueError("embedded gloss must be a scalar")
     item = scalar[0]
-    return item.decode("utf-8") if isinstance(item, bytes) else str(item)
+    if not isinstance(item, (bytes, str)):
+        raise ValueError("embedded gloss must be text")
+    return item.decode("utf-8") if isinstance(item, bytes) else item
 
 
 def main() -> int:
@@ -367,11 +372,15 @@ def main() -> int:
         baseline, proposed, statuses = extract_video_tracks(
             args.front_video, args.side_video, matcher
         )
+    if args.gloss and embedded_gloss and args.gloss != embedded_gloss:
+        raise ValueError("Ground truth differs from embedded gloss")
     gloss = args.gloss or embedded_gloss
     if not gloss:
         raise ValueError("provide --gloss or embed a scalar gloss in the NPZ")
 
     engine = _build_engine(args.model, args.class_map)
+    if gloss not in engine.class_map.values():
+        raise ValueError("Ground truth gloss is outside the model vocabulary")
     baseline_tracking = tracking_metrics(baseline)
     proposed_tracking = tracking_metrics(proposed)
     recovery = joint_recovery_rate(baseline, proposed, statuses)
@@ -413,7 +422,8 @@ def main() -> int:
         },
     }
     args.report.parent.mkdir(parents=True, exist_ok=True)
-    args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    with staged_outputs(args.report) as (stage,):
+        stage.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(
         format_summary_table(
             baseline_tracking,

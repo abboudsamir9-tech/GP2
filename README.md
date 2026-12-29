@@ -103,9 +103,73 @@ python scripts/preprocess_dataset.py --videos-dir data/raw/videos \
 python scripts/train_expanded_31.py --run-dir artifacts/expanded_31
 ```
 
-A run never overwrites an earlier one: use a new `--run-dir` for each
-experiment. To use a trained model, copy its `best_model.pth` or
-`optimized_model.pt` into `weights/` and its `class_map.json` into `configs/`.
+A run uses a fresh output location. Offline training and optimization refuse
+the deployed weights, class map and shared evaluation/benchmark reports as
+output destinations. The compact trainer requires an explicit offline
+`--output-weights` path and reads signer membership from `--membership-report`.
+Its related outputs are published after successful evaluation and export.
+For example:
+
+```powershell
+python scripts/train_classifier.py --dataset-h5 artifacts/dataset.h5 --output-weights artifacts/my_run/best_model.pth
+```
+
+To deploy a new experiment, explicitly install the verified matching FP32,
+INT8 and class-map artifacts together while the application is stopped.
+
+### Recover an interrupted offline publication
+
+1. Stop writers and readers of the affected offline outputs. Preserve a copy
+   of the entire affected set, including hidden files in every output directory.
+   Keep the original paths in place. Use one local account and the same system
+   temporary directory for all cooperating processes.
+2. Inspect the hidden `.<destination>.gp2-txn` files. The second line is JSON.
+   Secondary records identify the coordinator. Its `paths` array lists the
+   original absolute destinations in order. Check them against your intended
+   offline run. Never supply untrusted paths or deployed model files.
+3. From the project root run the recovery utility with **all** those destinations
+   in order. For example, for compact preprocessing use
+
+   ```powershell
+   python src/asl_stereo/artifact_io.py artifacts/my_run/class_map.json artifacts/my_run/dataset.h5
+   ```
+
+   The utility verifies the record and file hashes. During preparation it keeps
+   the originals. During incomplete publication it restores the originals and
+   removes newly installed files that were previously absent. After commit it
+   keeps the new generation and finishes cleanup. You can repeat the command
+   after interruption. A successful second run reports `no pending transaction`.
+4. If a record is corrupt, a required backup is missing, or a hash differs,
+   keep the complete set isolated. Restore damaged evidence only from a known
+   matching independent copy and retry, or rebuild in a separate run directory.
+   Never restore a loose `.backup`, promote a `.partial` or `.tmp`, or delete a
+   transaction record to bypass a safety check. Preserve the test-start marker.
+   Orphan temporary files from before the first record can be archived after
+   confirming that the writer stopped and no transaction references them.
+
+### Reading a dataset or model
+
+Project readers share per-path locks during validation and use. A conflicting
+publication or pending recovery stops the operation. Retry after the writer
+finishes or recover the entire set as above. Use the same local temporary
+directory for all processes. Independent tools opening files directly can
+observe intermediate versions. These guarantees cover cooperating local
+processes and assume working file locks and atomic same-directory renames.
+
+Compact HDF5 requires an embedded `class_map` (index to gloss). Partitioned
+HDF5 requires `class_mapping` (gloss to index). Class IDs must be integers in
+range. JSON maps may use canonical decimal keys or ordered lists. A changed
+gloss at any index invalidates the pairing. Regenerate legacy datasets missing
+the binding from authoritative labelled sources. Keep the vocabulary supplied
+by the run when moving its files.
+
+Inference and optimization require the model's embedded vocabulary. The
+verified legacy FP32 has a separate binding to the exact checkpoint hash
+and ordered 31-sign vocabulary. Other unbound weights can only be inspected
+or restored for tensor checks with `restore_only=True` on the inference
+engine. Prediction is disabled in that mode. Historical feature audits without
+a dataset digest and class order must be regenerated to accompany a new
+comparison. The default unbound audit is skipped with a message.
 
 The smoothing window in `PreprocessingConfig`
 (`src/asl_stereo/preprocessing/pipeline.py`) must be the one the deployed

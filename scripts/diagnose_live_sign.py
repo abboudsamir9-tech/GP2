@@ -13,6 +13,7 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+from asl_stereo.artifact_io import reading
 from asl_stereo.landmarks import PoseHandsExtractor
 from asl_stereo.models import InferenceEngine, SignSequenceClassifier
 from asl_stereo.models.checkpoint import load_class_map
@@ -33,6 +34,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+@reading("checkpoint", "class_map_path")
 def load_engine(checkpoint: Path | None, class_map_path: Path) -> InferenceEngine:
     """Load the given model, or the first deployed model that works."""
     if not class_map_path.is_file():

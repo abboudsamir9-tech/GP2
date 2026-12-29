@@ -18,6 +18,7 @@ SOURCE_ROOT = PROJECT_ROOT / "src"
 if str(SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(SOURCE_ROOT))
 
+from asl_stereo.artifact_io import reading
 from asl_stereo.capture import CameraWorker, Synchronizer  # noqa: E402
 from asl_stereo.contracts import LandmarkFrame, TimestampedFrame  # noqa: E402
 from asl_stereo.landmarks import PoseHandsExtractor, draw_asl_overlay  # noqa: E402
@@ -138,6 +139,7 @@ class LiveWindowPreprocessor:
         return self.pipeline.process_live_window(raw_window)
 
 
+@reading("weights_path", "class_map_path")
 def _load_engine(weights_path: Path | None, class_map_path: Path) -> InferenceEngine:
     import torch
 

@@ -4,17 +4,17 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import pickle
 import struct
-import tempfile
-import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import torch
 from torch import nn
+
+from asl_stereo.artifact_io import reading, staged_outputs
+from asl_stereo.artifact_validation import class_indices, read_json, check_checkpoint_map
 
 CHECKPOINT_KEYS = {
     "model_state_dict",
@@ -26,8 +26,6 @@ CHECKPOINT_KEYS = {
     "best_val_acc",
 }
 LOGGER = logging.getLogger(__name__)
-_REPLACE_ATTEMPTS = 5
-_REPLACE_RETRY_SECONDS = 0.1
 
 
 class ModelArtifactError(ValueError):
@@ -51,20 +49,7 @@ def _resolve_checkpoint_output_path(output_path: str | Path) -> tuple[Path, str]
         raise
 
 
-def _replace_checkpoint_with_retry(temporary_path: Path, output_path: Path) -> None:
-    """Wait briefly for transient Windows sharing locks on the target."""
-    for attempt in range(_REPLACE_ATTEMPTS):
-        try:
-            os.replace(temporary_path, output_path)
-            return
-        except PermissionError as error:
-            if os.name != "nt" or getattr(error, "winerror", None) not in {5, 32, 33}:
-                raise
-            if attempt == _REPLACE_ATTEMPTS - 1:
-                raise
-            time.sleep(_REPLACE_RETRY_SECONDS * (attempt + 1))
-
-
+@reading("checkpoint_path")
 def load_checkpoint(checkpoint_path: str | Path) -> Mapping[str, Any]:
     try:
         payload = torch.load(
@@ -87,8 +72,9 @@ def load_checkpoint(checkpoint_path: str | Path) -> Mapping[str, Any]:
     return payload
 
 
+@reading("checkpoint_path")
 def load_model_weights(
-    model: nn.Module, checkpoint_path: str | Path, *, strict: bool = True
+    model: nn.Module, checkpoint_path: str | Path, *, strict: bool = True, class_map=None
 ) -> nn.Module:
     checkpoint = load_checkpoint(checkpoint_path)
     if "model_state_dict" in checkpoint:
@@ -109,7 +95,17 @@ def load_model_weights(
         raise ValueError("checkpoint must contain a state dictionary")
     if any(not isinstance(name, str) for name in state_dict):
         raise ValueError("checkpoint parameter names must be strings")
+    if class_map is not None:
+        head = state_dict.get("classification_head.weight")
+        if (isinstance(head, torch.Tensor) and hasattr(model, "classification_head")
+                and head.shape != model.classification_head.weight.shape):
+            raise ValueError("size mismatch for classification_head.weight")
+        check_checkpoint_map(checkpoint, checkpoint_path, class_indices(class_map))
+    binding = class_map
+    if "class_map" in checkpoint:
+        binding = class_indices(checkpoint["class_map"])
     model.load_state_dict(state_dict, strict=strict)
+    model.artifact_vocabulary = dict(binding) if binding is not None else None
     return model
 
 
@@ -123,14 +119,18 @@ def save_training_checkpoint(
     epoch: int,
     best_val_acc: float,
     model_type: str = "bilstm_attention",
+    class_map: Mapping[int, str] | None = None,
 ) -> Path:
     if num_classes < 2 or window_size <= 0 or feature_dim <= 0 or epoch < 0:
         raise ValueError("checkpoint dimensions and epoch are invalid")
     if not 0.0 <= best_val_acc <= 1.0:
         raise ValueError("best_val_acc must be in [0, 1]")
+    if getattr(model, "num_classes", num_classes) != num_classes:
+        raise ValueError("checkpoint num_classes does not match model")
+    if getattr(model, "input_features", feature_dim) != feature_dim:
+        raise ValueError("checkpoint feature_dim does not match model")
 
     output, clean_path = _resolve_checkpoint_output_path(output_path)
-    output.parent.mkdir(parents=True, exist_ok=True)
 
     payload = {
         "model_state_dict": model.state_dict(),
@@ -152,54 +152,61 @@ def save_training_checkpoint(
         payload["feature_alignment"] = (
             "dominant_right_neutral_prefix_v1" if model.feature_alignment_enabled else "none"
         )
+    if class_map is not None:
+        normalized_map = load_class_map(class_map)
+        if len(normalized_map) != num_classes:
+            raise ValueError("class map size does not match checkpoint num_classes")
+        if getattr(model, "artifact_vocabulary", normalized_map) != normalized_map:
+            raise ValueError("Cannot rebind restored weights to a different vocabulary")
+        payload["class_map"] = normalized_map
 
-    temporary_path: Path | None = None
     try:
-        # The handle must be closed before os.replace on Windows.  Keeping the
-        # temporary file beside the target also permits an atomic replacement.
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=output.parent,
-            prefix=f".{output.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as temporary_file:
-            temporary_path = Path(temporary_file.name)
-            torch.save(payload, temporary_file)
-            temporary_file.flush()
-            os.fsync(temporary_file.fileno())
-        _replace_checkpoint_with_retry(temporary_path, output)
+        with staged_outputs(output) as (staged,):
+            with staged.open("wb") as stream:
+                torch.save(payload, stream)
+            loaded = load_checkpoint(staged)
+            if set(loaded) != set(payload) or any(
+                loaded[name] != value for name, value in payload.items() if name != "model_state_dict"
+            ):
+                raise ValueError("Generated checkpoint metadata differs from the requested checkpoint")
+            saved_state = loaded["model_state_dict"]
+            if not isinstance(saved_state, Mapping) or set(saved_state) != set(payload["model_state_dict"]):
+                raise ValueError("Generated checkpoint has an invalid state dictionary")
+            for name, tensor in payload["model_state_dict"].items():
+                saved = saved_state[name]
+                if (
+                    not isinstance(saved, torch.Tensor)
+                    or saved.dtype != tensor.dtype
+                    or not torch.isfinite(saved).all().item()
+                    or not torch.equal(saved, tensor.detach().cpu())
+                ):
+                    raise ValueError(f"Generated checkpoint contains invalid weights: {name}")
     except OSError as error:
         if error.errno == 22:
             LOGGER.error("Invalid checkpoint output path: %r", clean_path)
         raise
-    finally:
-        if temporary_path is not None:
-            try:
-                temporary_path.unlink(missing_ok=True)
-            except OSError:
-                LOGGER.warning(
-                    "Could not remove temporary checkpoint: %r", str(temporary_path)
-                )
-
     return output
 
 
 def save_class_map(class_map: Mapping[int, str], output_path: str | Path) -> Path:
     normalized = load_class_map(class_map)
     output = Path(output_path)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(
-        json.dumps({str(index): label for index, label in normalized.items()}, indent=2)
-        + "\n",
-        encoding="utf-8",
-    )
+    with staged_outputs(output) as (staged,):
+        staged.write_text(
+            json.dumps({str(index): label for index, label in normalized.items()}, indent=2)
+            + "\n",
+            encoding="utf-8",
+        )
+        if load_class_map(staged) != normalized:
+            raise ValueError("Generated class map differs from the requested vocabulary")
     return output
 
 
 def _validate_checkpoint_schema(model: nn.Module, checkpoint: Mapping[str, Any]) -> None:
     expected_classes = getattr(model, "num_classes", None)
     try:
+        if any(type(checkpoint[key]) is not int for key in ("num_classes", "feature_dim", "window_size")):
+            raise ValueError("checkpoint dimensions must be integers")
         num_classes = int(checkpoint["num_classes"])
         feature_dim = int(checkpoint["feature_dim"])
         window_size = int(checkpoint["window_size"])
@@ -233,23 +240,8 @@ def load_class_map(
     source: Mapping[int | str, str] | Sequence[str] | str | Path,
 ) -> dict[int, str]:
     if isinstance(source, (str, Path)):
-        with Path(source).open("r", encoding="utf-8") as stream:
-            source = json.load(stream)
-
-    if isinstance(source, Mapping):
-        class_map = {int(index): str(label) for index, label in source.items()}
-    elif isinstance(source, Sequence) and not isinstance(source, (str, bytes)):
-        class_map = {index: str(label) for index, label in enumerate(source)}
-    else:
-        raise TypeError("class map must be a mapping, sequence, or JSON path")
-
-    if not class_map or sorted(class_map) != list(range(len(class_map))):
-        raise ValueError("class map indices must be contiguous and start at zero")
-    if any(not label for label in class_map.values()):
-        raise ValueError("class labels must be non-empty")
-    if len(set(class_map.values())) != len(class_map):
-        raise ValueError("class labels must be unique")
-    return class_map
+        source = read_json(source)
+    return class_indices(source)
 
 
 __all__ = [

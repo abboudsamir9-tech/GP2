@@ -7,10 +7,13 @@ from pathlib import Path
 
 import pandas as pd
 
+from asl_stereo.artifact_io import reading
+
 REQUIRED_COLUMNS = ("video_id", "gloss_label", "signer_id")
 
 
 class ASLCitizenReader:
+    @reading("metadata_csv")
     def __init__(self, metadata_csv: str | Path, raw_dir: str | Path) -> None:
         self.metadata_csv = Path(metadata_csv)
         self.raw_dir = Path(raw_dir)

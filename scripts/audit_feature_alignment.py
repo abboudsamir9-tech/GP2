@@ -18,6 +18,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
+from asl_stereo.artifact_io import reading, staged_outputs
+from asl_stereo.artifact_validation import file_digest
 from asl_stereo.dataset.comparison_protocol import freeze_existing_partitions, load_partition
 from asl_stereo.models.checkpoint import load_class_map
 from asl_stereo.preprocessing import (
@@ -148,16 +150,18 @@ def raw_clip_audit(video_path: Path) -> dict:
     }
 
 
+@reading("dataset_path", "membership_report", "metadata_csv", "class_map_path")
 def run_audit(dataset_path, membership_report, metadata_csv, class_map_path, videos_dir,
               output_path, *, raw_videos_per_class=2) -> dict:
-    partitions, digest = freeze_existing_partitions(dataset_path, membership_report, metadata_csv)
     class_map = load_class_map(class_map_path)
+    partitions, digest = freeze_existing_partitions(dataset_path, membership_report, metadata_csv, class_map)
     train = load_partition(dataset_path, partitions["train"])
     val = load_partition(dataset_path, partitions["val"])
     features, labels, videos = (np.concatenate((a, b)) for a, b in zip(train, val, strict=True))
     report = {
         "scope": "training_and_validation_only", "test_features_read": False,
         "split_membership_sha256": digest,
+        "dataset_sha256": file_digest(dataset_path), "class_order": list(class_map.values()),
         "data_implementation_directory": "src/asl_stereo/dataset (there is no src/asl_stereo/data package)",
         "alignment": alignment_checks(),
         "feature_statistics": summarize_feature_hands(features, labels, videos, class_map),
@@ -205,7 +209,8 @@ def run_audit(dataset_path, membership_report, metadata_csv, class_map_path, vid
         "short_clips_in_diagnostic_sample": short_count, "checked_clips": len(checked),
     })
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    with staged_outputs(output_path) as (stage,):
+        stage.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     print(f"Feature audit written to {output_path}", flush=True)
     return report
 

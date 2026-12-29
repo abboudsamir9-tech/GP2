@@ -13,6 +13,7 @@ import numpy as np
 import numpy.typing as npt
 
 from asl_stereo.contracts import FEATURE_COUNT, JOINT_COUNT
+from asl_stereo.artifact_io import staged_outputs
 from asl_stereo.landmarks import PoseHandsExtractor
 from asl_stereo.preprocessing import PreprocessingPipeline
 
@@ -128,11 +129,12 @@ class BatchFeatureExtractor:
             for joint in range(JOINT_COUNT)
             for axis in ("x", "y", "z")
         ]
-        with output_path.open("w", encoding="utf-8", newline="") as stream:
-            writer = csv.writer(stream, lineterminator="\n")
-            writer.writerow(header)
-            for frame_index, frame in enumerate(sequence):
-                writer.writerow([frame_index, *frame.reshape(FEATURE_COUNT).tolist()])
+        with staged_outputs(output_path) as (staged,):
+            with staged.open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.writer(stream, lineterminator="\n")
+                writer.writerow(header)
+                for frame_index, frame in enumerate(sequence):
+                    writer.writerow([frame_index, *frame.reshape(FEATURE_COUNT).tolist()])
         return output_path
 
     @staticmethod

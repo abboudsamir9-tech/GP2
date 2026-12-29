@@ -23,10 +23,13 @@ SOURCE_ROOT = PROJECT_ROOT / "src"
 if str(SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(SOURCE_ROOT))
 
+from asl_stereo.artifact_validation import label_ids
 from asl_stereo.contracts import FEATURE_COUNT, JOINT_COUNT
 from asl_stereo.dataset import load_signer_metadata
+from asl_stereo.dataset.artifact_schema import validate_written_dataset
+from asl_stereo.artifact_io import staged_outputs, validate_output_paths
 from asl_stereo.landmarks import PoseHandsExtractor
-from asl_stereo.models.checkpoint import save_class_map
+from asl_stereo.models.checkpoint import load_class_map, save_class_map
 from asl_stereo.preprocessing import PreprocessingPipeline
 from asl_stereo.preprocessing.windows import (
     POSE_JOINT_SLICE,
@@ -125,7 +128,8 @@ def write_dataset(
     signer_ids: npt.ArrayLike | None = None,
 ) -> Path:
     feature_array = np.asarray(features, dtype=np.float32)
-    label_array = np.asarray(labels, dtype=np.int64)
+    normalized_map = load_class_map(class_map)
+    label_array = label_ids(labels, normalized_map)
     if feature_array.ndim != 3 or feature_array.shape[1:] != (
         WINDOW_SIZE,
         FEATURE_COUNT,
@@ -133,6 +137,8 @@ def write_dataset(
         raise ValueError(f"features must have shape (N, {WINDOW_SIZE}, {FEATURE_COUNT})")
     if label_array.shape != (feature_array.shape[0],):
         raise ValueError("labels must have shape (N,) matching features")
+    if not len(feature_array):
+        raise ValueError("dataset contains no feature windows")
     if not np.isfinite(feature_array).all():
         raise ValueError("features must contain only finite values")
     provenance = {}
@@ -148,30 +154,34 @@ def write_dataset(
         raise ValueError("signer_ids require video_ids")
 
     output = Path(output_path)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with h5py.File(output, "w") as h5_file:
-        h5_file.create_dataset(
-            "features",
-            data=feature_array,
-            dtype=np.float32,
-            compression="gzip",
-            shuffle=True,
-        )
-        h5_file.create_dataset(
-            "labels",
-            data=label_array,
-            dtype=np.int64,
-            compression="gzip",
-        )
-        for name, identifiers in provenance.items():
-            h5_file.create_dataset(name, data=identifiers, dtype=h5py.string_dtype("utf-8"))
-        h5_file.attrs["window_size"] = WINDOW_SIZE
-        h5_file.attrs["feature_dim"] = FEATURE_COUNT
-        h5_file.attrs["stride"] = STRIDE
-        h5_file.attrs["source_video_count"] = int(source_video_count)
-        h5_file.attrs["class_map"] = json.dumps(
-            {str(index): gloss for index, gloss in class_map.items()}, sort_keys=True
-        )
+    attributes = {
+        "window_size": WINDOW_SIZE,
+        "feature_dim": FEATURE_COUNT,
+        "stride": STRIDE,
+        "source_video_count": int(source_video_count),
+        "class_map": json.dumps({str(index): gloss for index, gloss in normalized_map.items()}, sort_keys=True),
+    }
+    arrays = {"features": feature_array, "labels": label_array, **provenance}
+    with staged_outputs(output) as (staged,):
+        with h5py.File(staged, "w") as h5_file:
+            h5_file.create_dataset(
+                "features",
+                data=feature_array,
+                dtype=np.float32,
+                compression="gzip",
+                shuffle=True,
+            )
+            h5_file.create_dataset(
+                "labels",
+                data=label_array,
+                dtype=np.int64,
+                compression="gzip",
+            )
+            for name, identifiers in provenance.items():
+                h5_file.create_dataset(name, data=identifiers, dtype=h5py.string_dtype("utf-8"))
+            for name, value in attributes.items():
+                h5_file.attrs[name] = value
+        validate_written_dataset(staged, layout="compact", arrays=arrays, attributes=attributes)
     return output
 
 
@@ -189,6 +199,10 @@ def preprocess_dataset(
     default_metadata = PROJECT_ROOT / "data" / "data.csv"
     if metadata_csv is None and default_metadata.is_file():
         metadata_csv = default_metadata
+    validate_output_paths(
+        output_h5, class_map_out,
+        inputs=[record.path for record in records] + ([metadata_csv] if metadata_csv is not None else []),
+    )
     signer_map = load_signer_metadata(metadata_csv)
 
     feature_batches: list[npt.NDArray[np.float32]] = []
@@ -238,17 +252,21 @@ def preprocess_dataset(
 
     features = np.ascontiguousarray(np.concatenate(feature_batches), dtype=np.float32)
     labels = np.ascontiguousarray(np.concatenate(label_batches), dtype=np.int64)
-    write_dataset(
-        output_h5,
-        features,
-        labels,
-        class_map=class_map,
-        source_video_count=len(records) - len(skipped),
-        video_ids=np.concatenate(video_batches),
-        signer_ids=np.concatenate(signer_batches),
-    )
-    # The serving contract is integer class ID -> gloss token.
-    save_class_map(class_map, class_map_out)
+    # The HDF5 file is the dataset's primary output, so publish it last.
+    with staged_outputs(class_map_out, output_h5) as (staged_map, staged_dataset):
+        write_dataset(
+            staged_dataset,
+            features,
+            labels,
+            class_map=class_map,
+            source_video_count=len(records) - len(skipped),
+            video_ids=np.concatenate(video_batches),
+            signer_ids=np.concatenate(signer_batches),
+        )
+        save_class_map(class_map, staged_map)
+        with h5py.File(staged_dataset, "r") as artifact:
+            if load_class_map(json.loads(artifact.attrs["class_map"])) != load_class_map(staged_map):
+                raise ValueError("Generated dataset and class map disagree")
     print_dataset_summary(features, labels, class_map, skipped=skipped)
     return features, labels, class_map
 

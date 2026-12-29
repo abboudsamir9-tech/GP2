@@ -29,6 +29,9 @@ from asl_stereo.models import (  # noqa: E402
     load_class_map,
     load_model_weights,
 )
+from asl_stereo.artifact_io import read_artifacts, reading, staged_outputs, validate_output_paths
+
+from asl_stereo.artifact_validation import check_checkpoint_map, parse_json, file_digest
 
 INPUT_SHAPE = (1, 45, 138)
 METADATA_FILENAME = "metadata.json"
@@ -74,6 +77,7 @@ def validate_input_tensor(tensor: torch.Tensor) -> None:
         raise ValueError("representative input must contain only finite values")
 
 
+@reading("checkpoint_path")
 def load_fp32_classifier(
     checkpoint_path: str | Path,
 ) -> tuple[SignSequenceClassifier, dict[str, Any]]:
@@ -121,6 +125,8 @@ def load_fp32_classifier(
     )
     load_model_weights(model, checkpoint_path, strict=True)
     model.cpu().eval()
+    if any(not torch.isfinite(param).all().item() for param in model.parameters()):
+        raise ValueError("checkpoint contains non-finite model weights")
     metadata = {
         "num_classes": int(checkpoint["num_classes"]),
         "window_size": int(checkpoint["window_size"]),
@@ -130,6 +136,15 @@ def load_fp32_classifier(
         "feature_alignment": checkpoint.get("feature_alignment", "none"),
         "model_config": checkpoint.get("model_config", {}),
     }
+    if "class_map" in checkpoint:
+        if not isinstance(checkpoint["class_map"], Mapping):
+            raise ValueError("checkpoint class map must be an embedded mapping")
+        bound_map = load_class_map(checkpoint["class_map"])
+        if len(bound_map) != metadata["num_classes"]:
+            raise ValueError("checkpoint class map size does not match num_classes")
+        metadata["class_map"] = bound_map
+    model.artifact_vocabulary = metadata.get("class_map")
+    model.source_sha256 = file_digest(checkpoint_path)
     return model, metadata
 
 
@@ -145,6 +160,43 @@ def quantize_dynamic_model(model: nn.Module) -> nn.Module:
     return quantized.eval()
 
 
+@reading("path")
+def load_validated_export(
+    path: str | Path, representative_input: torch.Tensor, *, class_map: Mapping[int | str, str],
+    feature_alignment: str, source_sha256: str | None = None, model_type: str = "bilstm_attention_dynamic_int8",
+) -> torch.jit.ScriptModule:
+    """Validate the serialized serving artifact and its actual output contract."""
+    validate_input_tensor(representative_input)
+    normalized_map = load_class_map(class_map)
+    extra_files = {METADATA_FILENAME: ""}
+    scripted = torch.jit.load(str(path), map_location="cpu", _extra_files=extra_files).eval()
+    metadata = parse_json(extra_files[METADATA_FILENAME])
+    if not isinstance(metadata, dict) or (
+        (source_sha256 is not None and metadata.get("source_sha256") != source_sha256)
+        or metadata.get("num_classes") != len(normalized_map)
+        or metadata.get("window_size") != INPUT_SHAPE[1]
+        or metadata.get("feature_dim") != INPUT_SHAPE[2]
+        or metadata.get("internal_feature_dim") != INTERNAL_FEATURE_COUNT
+        or metadata.get("model_type") != model_type
+        or metadata.get("feature_alignment") != feature_alignment
+        or metadata.get("class_map") != {str(i): gloss for i, gloss in normalized_map.items()}
+    ):
+        raise ValueError("Generated INT8 model metadata does not match the requested contract")
+    with torch.no_grad():
+        logits, probabilities = scripted(representative_input)
+    shape = (1, len(normalized_map))
+    if (
+        logits.shape != shape or probabilities.shape != shape
+        or logits.dtype != torch.float32 or probabilities.dtype != torch.float32
+        or not torch.isfinite(logits).all().item()
+        or not torch.isfinite(probabilities).all().item()
+        or (probabilities < 0).any().item()
+        or not torch.allclose(probabilities.sum(dim=-1), torch.ones(1), atol=1e-6, rtol=1e-6)
+    ):
+        raise ValueError("Generated INT8 model has an invalid inference output")
+    return scripted
+
+
 def export_torchscript(
     model: nn.Module,
     output_path: str | Path,
@@ -156,10 +208,14 @@ def export_torchscript(
     """Trace and save the optimized model with its inference contract embedded."""
     validate_input_tensor(representative_input)
     normalized_map = load_class_map(class_map)
-    output = Path(output_path)
-    output.parent.mkdir(parents=True, exist_ok=True)
+    if getattr(model, "artifact_vocabulary", normalized_map) != normalized_map:
+        raise ValueError("Unverified or mismatched checkpoint vocabulary for export")
+    output, = validate_output_paths(output_path)
+    if getattr(model, "num_classes", len(normalized_map)) != len(normalized_map):
+        raise ValueError("class map size does not match model num_classes")
     metadata = {
         "schema_version": 1,
+        "source_sha256": getattr(model, "source_sha256", None),
         "model_type": model_type,
         "num_classes": len(normalized_map),
         "window_size": INPUT_SHAPE[1],
@@ -175,11 +231,16 @@ def export_torchscript(
         traced = torch.jit.trace(
             trace_target, representative_input, check_trace=True, strict=True
         )
-    torch.jit.save(
-        traced,
-        str(output),
-        _extra_files={METADATA_FILENAME: json.dumps(metadata, sort_keys=True)},
-    )
+    with staged_outputs(output) as (staged,):
+        torch.jit.save(
+            traced,
+            str(staged),
+            _extra_files={METADATA_FILENAME: json.dumps(metadata, sort_keys=True)},
+        )
+        load_validated_export(
+            staged, representative_input, class_map=normalized_map,
+            feature_alignment=metadata["feature_alignment"], model_type=model_type,
+        )
     return traced
 
 
@@ -267,7 +328,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--report-out",
         type=Path,
-        default=PROJECT_ROOT / "reports" / "quantization_benchmark.json",
+        default=None,
+        help="Default: quantization_benchmark.json next to --output-model.",
     )
     parser.add_argument("--warmup", type=int, default=50)
     parser.add_argument("--iterations", type=int, default=200)
@@ -281,61 +343,67 @@ def main() -> int:
     args = build_parser().parse_args()
     if args.num_threads < 1:
         raise ValueError("num-threads must be at least one")
+    report_path = args.report_out or args.output_model.with_name("quantization_benchmark.json")
+    output, report_path = validate_output_paths(
+        args.output_model, report_path, inputs=(args.input_weights, args.class_map),
+    )
     torch.manual_seed(args.seed)
     torch.set_num_threads(args.num_threads)
+    with read_artifacts(args.input_weights, args.class_map):
+        return _optimize(args, output, report_path)
+
+
+def _optimize(args, output, report_path):
     class_map = load_class_map(args.class_map)
     fp32_model, checkpoint_metadata = load_fp32_classifier(args.input_weights)
     if len(class_map) != checkpoint_metadata["num_classes"]:
         raise ValueError("class map size does not match checkpoint num_classes")
 
+    check_checkpoint_map(checkpoint_metadata, args.input_weights, class_map)
+    fp32_model.artifact_vocabulary = class_map
     representative_input = torch.randn(*INPUT_SHAPE, dtype=torch.float32)
     int8_model = quantize_dynamic_model(fp32_model)
-    export_torchscript(
-        int8_model,
-        args.output_model,
-        representative_input,
-        class_map=class_map,
-    )
-    extra_files = {METADATA_FILENAME: ""}
-    production_model = torch.jit.load(
-        str(args.output_model), map_location="cpu", _extra_files=extra_files
-    ).eval()
-
-    baseline = benchmark_model(
-        fp32_model,
-        representative_input,
-        args.input_weights,
-        warmup=args.warmup,
-        iterations=args.iterations,
-    )
-    optimized = benchmark_model(
-        production_model,
-        representative_input,
-        args.output_model,
-        warmup=args.warmup,
-        iterations=args.iterations,
-    )
-    report = {
-        "input_contract": {"shape": list(INPUT_SHAPE), "dtype": "float32", "device": "cpu"},
-        "benchmark": {"warmup": args.warmup, "iterations": args.iterations,
-                      "cpu_num_threads": args.num_threads},
-        "checkpoint_contract": checkpoint_metadata,
-        "baseline_fp32": asdict(baseline),
-        "optimized_int8_torchscript": asdict(optimized),
-        "latency_gate_ms": 80.0,
-        "latency_gate_passed": optimized.p95_ms < 80.0,
-        "torch_version": torch.__version__,
-    }
-    args.report_out.parent.mkdir(parents=True, exist_ok=True)
-    args.report_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(format_comparison_table(baseline, optimized))
-    if optimized.p95_ms >= 80.0:
-        raise AssertionError(
-            f"optimized p95 latency {optimized.p95_ms:.3f} ms must be < 80 ms"
+    with staged_outputs(output, report_path) as (staged_model, staged_report):
+        export_torchscript(
+            int8_model, staged_model, representative_input, class_map=class_map,
         )
+        production_model = load_validated_export(
+            staged_model, representative_input, class_map=class_map,
+            feature_alignment=checkpoint_metadata["feature_alignment"], source_sha256=fp32_model.source_sha256,
+        )
+        baseline = benchmark_model(
+            fp32_model, representative_input, args.input_weights,
+            warmup=args.warmup, iterations=args.iterations,
+        )
+        optimized = benchmark_model(
+            production_model, representative_input, staged_model,
+            warmup=args.warmup, iterations=args.iterations,
+        )
+        report = {
+            "input_contract": {"shape": list(INPUT_SHAPE), "dtype": "float32", "device": "cpu"},
+            "benchmark": {"warmup": args.warmup, "iterations": args.iterations,
+                          "cpu_num_threads": args.num_threads},
+            "checkpoint_contract": checkpoint_metadata,
+            "source_sha256": fp32_model.source_sha256,
+            "export_sha256": file_digest(staged_model),
+            "baseline_fp32": asdict(baseline),
+            "optimized_int8_torchscript": asdict(optimized),
+            "latency_gate_ms": 80.0,
+            "latency_gate_passed": optimized.p95_ms < 80.0,
+            "torch_version": torch.__version__,
+        }
+        print(format_comparison_table(baseline, optimized))
+        if not report["latency_gate_passed"]:
+            raise AssertionError(
+                f"optimized p95 latency {optimized.p95_ms:.3f} ms must be < 80 ms"
+            )
+        serialized = json.dumps(report, indent=2, allow_nan=False) + "\n"
+        staged_report.write_text(serialized, encoding="utf-8")
+        if staged_report.read_text(encoding="utf-8") != serialized:
+            raise ValueError("Generated benchmark report failed read-back validation")
     print(f"PASS: INT8 TorchScript p95 {optimized.p95_ms:.3f} ms < 80 ms")
-    print(f"Report: {args.report_out}")
-    print(f"Model: {args.output_model}")
+    print(f"Report: {report_path}")
+    print(f"Model: {output}")
     return 0
 
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import math
 import os
@@ -25,6 +24,8 @@ SOURCE_ROOT = PROJECT_ROOT / "src"
 if str(SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(SOURCE_ROOT))
 
+from asl_stereo.artifact_io import reading
+from asl_stereo.artifact_validation import class_indices, compact_labels, label_ids, read_json
 from asl_stereo.contracts import FEATURE_COUNT
 from asl_stereo.dataset import LandmarkAugmentor, check_dataset_format
 from asl_stereo.models import SignSequenceClassifier, align_feature_window
@@ -36,7 +37,7 @@ class SequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
     def __init__(self, features: npt.ArrayLike, labels: npt.ArrayLike, *, augment: bool = False,
                  align_features: bool = False) -> None:
         feature_array = np.asarray(features, dtype=np.float32)
-        label_array = np.asarray(labels, dtype=np.int64)
+        label_array = label_ids(labels)
         if feature_array.ndim != 3 or feature_array.shape[1:] != (
             WINDOW_SIZE,
             FEATURE_COUNT,
@@ -81,7 +82,8 @@ def discover_metadata_csv() -> Path | None:
 
 
 def compute_class_weights(labels: npt.ArrayLike, class_map: dict[int, str]) -> torch.Tensor:
-    values = np.asarray(labels, dtype=np.int64)
+    class_map = class_indices(class_map)
+    values = label_ids(labels, class_map)
     counts = np.bincount(values, minlength=len(class_map))
     if values.size == 0 or np.any(counts == 0):
         raise ValueError("every gloss must have training examples")
@@ -90,23 +92,25 @@ def compute_class_weights(labels: npt.ArrayLike, class_map: dict[int, str]) -> t
     return torch.tensor(np.clip(weights, 0.8, 1.6), dtype=torch.float32)
 
 
+@reading("report_path")
 def previous_test_signers(
     report_path: str | Path, labels: npt.ArrayLike, video_ids: npt.ArrayLike,
     signer_ids: npt.ArrayLike, *, min_test_videos_per_class: int,
 ) -> tuple[str, ...] | None:
     """Reuse holdout membership/provenance, never use its measured accuracy."""
+    values = label_ids(labels)
     path = Path(report_path)
     if not path.is_file():
         return None
     try:
-        previous = json.loads(path.read_text(encoding="utf-8"))
+        previous = read_json(path)
         if previous.get("evaluation_scope") != "unseen_signers":
             return None
         splits = previous["split_summary"]
         test_signers = tuple(splits["test"]["signer_ids"])
         previous_videos = {video for part in splits.values() for video in part["video_ids"]}
-        values, videos, signers = (np.asarray(labels, dtype=np.int64),
-                                  np.asarray(video_ids, dtype=str), np.asarray(signer_ids, dtype=str))
+        videos = np.asarray(video_ids, dtype=str)
+        signers = np.asarray(signer_ids, dtype=str)
         selected = np.isin(signers, test_signers)
         if (previous_videos != set(videos) or not test_signers
                 or not set(test_signers).issubset(set(signers))
@@ -143,12 +147,13 @@ def optimize_saved_checkpoint(checkpoint_path: str | Path, class_map_path: str |
     command = [sys.executable, str(PROJECT_ROOT / "scripts" / "optimize_model.py"),
                "--input-weights", str(checkpoint_path), "--output-model", str(optimized_model_path),
                "--class-map", str(class_map_path),
-               "--report-out", str(PROJECT_ROOT / "reports" / "quantization_benchmark.json")]
+               "--report-out", str(Path(optimized_model_path).with_name("quantization_benchmark.json"))]
     environment = os.environ.copy()
     environment.update(OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
     subprocess.run(command, check=True, cwd=PROJECT_ROOT, env=environment)
 
 
+@reading("dataset_path")
 def load_feature_artifact(
     dataset_path: str | Path,
 ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.int64]]:
@@ -160,7 +165,7 @@ def load_feature_artifact(
         if "features" not in h5_file or "labels" not in h5_file:
             raise ValueError("dataset must contain root features and labels datasets")
         features = np.asarray(h5_file["features"], dtype=np.float32)
-        labels = np.asarray(h5_file["labels"], dtype=np.int64)
+        labels = compact_labels(h5_file)
     # SequenceDataset owns shape, dtype, and finiteness validation.
     dataset = SequenceDataset(features, labels)
     return dataset.features, dataset.labels
@@ -178,7 +183,7 @@ def stratified_split_indices(
     Singleton classes remain in training because they cannot be split without
     removing that class from the optimization set.
     """
-    values = np.asarray(labels, dtype=np.int64)
+    values = label_ids(labels)
     if values.ndim != 1 or values.size < 2:
         raise ValueError("labels must be a one-dimensional array with at least two samples")
     if not 0.0 < validation_ratio < 1.0:
@@ -266,7 +271,8 @@ def build_evaluation_report(
     video_ids: npt.ArrayLike, class_map: dict[int, str],
 ) -> dict[str, object]:
     """Each source video gets one vote regardless of overlapping window count."""
-    y = np.asarray(targets, dtype=np.int64)
+    class_map = class_indices(class_map)
+    y = label_ids(targets, class_map)
     scores = np.asarray(probabilities, dtype=np.float32)
     videos = np.asarray(video_ids, dtype=str)
     if y.ndim != 1 or not len(y) or scores.shape != (len(y), len(class_map)) or videos.shape != y.shape:
@@ -332,7 +338,8 @@ def train_classifier(
     seed: int = 42,
     metadata_csv: str | Path | None = None,
     optimized_model_out: str | Path | None = None,
-    report_out: str | Path = PROJECT_ROOT / "reports" / "evaluation_metrics.json",
+    report_out: str | Path | None = None,
+    membership_report: str | Path | None = None,
 ) -> Path:
     """Production training is locked to the aligned two-layer BiLSTM."""
     from scripts.aligned_bilstm_training import run_aligned_bilstm
@@ -343,6 +350,7 @@ def train_classifier(
         weight_decay=weight_decay, patience=patience, min_epochs=min_epochs,
         seed=seed, metadata_csv=metadata_csv,
         optimized_model_out=optimized_model_out, report_out=report_out,
+        membership_report=membership_report,
     )
 
 
@@ -361,7 +369,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-weights",
         type=Path,
-        default=PROJECT_ROOT / "weights" / "best_model.pth",
+        required=True,
+        help="Offline output checkpoint, for example artifacts/my_run/best_model.pth.",
     )
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--epochs", type=int, default=60)
@@ -371,8 +380,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-epochs", type=int, default=30)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--metadata-csv", type=Path, default=None)
-    parser.add_argument("--report-out", type=Path, default=PROJECT_ROOT / "reports" / "evaluation_metrics.json")
-    parser.add_argument("--optimized-model-out", type=Path, default=PROJECT_ROOT / "weights" / "optimized_model.pt")
+    parser.add_argument("--membership-report", type=Path,
+                        default=PROJECT_ROOT / "reports" / "evaluation_metrics.json",
+                        help="Read-only recorded signer membership.")
+    parser.add_argument("--report-out", type=Path, default=None,
+                        help="Default: evaluation_metrics.json beside the output checkpoint.")
+    parser.add_argument("--optimized-model-out", type=Path, default=None,
+                        help="Default: optimized_model.pt beside the output checkpoint.")
     return parser
 
 
@@ -390,6 +404,7 @@ def main() -> int:
         seed=args.seed,
         patience=args.patience, min_epochs=args.min_epochs, metadata_csv=args.metadata_csv,
         report_out=args.report_out, optimized_model_out=args.optimized_model_out,
+        membership_report=args.membership_report,
     )
     return 0
 

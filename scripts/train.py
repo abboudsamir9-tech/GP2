@@ -21,9 +21,11 @@ SOURCE_ROOT = PROJECT_ROOT / "src"
 if str(SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(SOURCE_ROOT))
 
+from asl_stereo.artifact_io import read_artifacts, staged_outputs, validate_output_paths
 from asl_stereo.dataset import HDF5SequenceDataset
 from asl_stereo.models import (
     SignSequenceClassifier,
+    load_model_weights,
     save_class_map,
     save_training_checkpoint,
 )
@@ -159,6 +161,12 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("batch size, epochs, learning rate, and patience must be positive")
     if args.num_workers < 0:
         raise SystemExit("num workers must be non-negative")
+    validate_output_paths(args.output_weights, args.class_map_out, inputs=(args.dataset_h5,))
+    with read_artifacts(args.dataset_h5):
+        return _train(args)
+
+
+def _train(args):
     set_reproducible_seed(args.seed)
     device = resolve_device(args.device)
     LOGGER.info("Training on %s", device)
@@ -172,7 +180,6 @@ def main(argv: list[str] | None = None) -> int:
     index_to_gloss = {
         index: gloss for gloss, index in train_dataset.class_mapping.items()
     }
-    save_class_map(index_to_gloss, args.class_map_out)
 
     loader_options = {
         "batch_size": args.batch_size,
@@ -192,49 +199,53 @@ def main(argv: list[str] | None = None) -> int:
     epochs_without_improvement = 0
     reached_target = False
     try:
-        for epoch_index in range(args.epochs):
-            train_loss, train_accuracy = train_one_epoch(
-                model, train_loader, criterion, optimizer, device
-            )
-            val_loss, val_accuracy = evaluate(model, val_loader, criterion, device)
-            scheduler.step()
-            LOGGER.info(
-                "Epoch %03d/%03d | train loss %.5f acc %.2f%% | "
-                "val loss %.5f acc %.2f%% | lr %.6g",
-                epoch_index + 1,
-                args.epochs,
-                train_loss,
-                train_accuracy * 100,
-                val_loss,
-                val_accuracy * 100,
-                optimizer.param_groups[0]["lr"],
-            )
-            if val_accuracy >= TARGET_ACCURACY and not reached_target:
-                reached_target = True
-                LOGGER.info("Validation accuracy reached the 85%% target")
-
-            if val_loss < best_val_loss:
-                best_val_loss = val_loss
-                best_val_accuracy = val_accuracy
-                epochs_without_improvement = 0
-                save_training_checkpoint(
-                    model,
-                    args.output_weights,
-                    num_classes=len(index_to_gloss),
-                    window_size=45,
-                    feature_dim=138,
-                    model_type="bilstm_attention",
-                    epoch=epoch_index + 1,
-                    best_val_acc=best_val_accuracy,
+        with staged_outputs(args.output_weights, args.class_map_out) as (staged_checkpoint, staged_map):
+            for epoch_index in range(args.epochs):
+                train_loss, train_accuracy = train_one_epoch(
+                    model, train_loader, criterion, optimizer, device
                 )
-            else:
-                epochs_without_improvement += 1
-                if epochs_without_improvement >= args.patience:
-                    LOGGER.info(
-                        "Early stopping after %d epochs without validation-loss improvement",
-                        args.patience,
+                val_loss, val_accuracy = evaluate(model, val_loader, criterion, device)
+                scheduler.step()
+                LOGGER.info(
+                    "Epoch %03d/%03d | train loss %.5f acc %.2f%% | "
+                    "val loss %.5f acc %.2f%% | lr %.6g",
+                    epoch_index + 1,
+                    args.epochs,
+                    train_loss,
+                    train_accuracy * 100,
+                    val_loss,
+                    val_accuracy * 100,
+                    optimizer.param_groups[0]["lr"],
+                )
+                if val_accuracy >= TARGET_ACCURACY and not reached_target:
+                    reached_target = True
+                    LOGGER.info("Validation accuracy reached the 85%% target")
+
+                if val_loss < best_val_loss:
+                    best_val_loss = val_loss
+                    best_val_accuracy = val_accuracy
+                    epochs_without_improvement = 0
+                    save_training_checkpoint(
+                        model,
+                        staged_checkpoint,
+                        num_classes=len(index_to_gloss),
+                        window_size=45,
+                        feature_dim=138,
+                        model_type="bilstm_attention",
+                        epoch=epoch_index + 1,
+                        best_val_acc=best_val_accuracy,
+                        class_map=index_to_gloss,
                     )
-                    break
+                else:
+                    epochs_without_improvement += 1
+                    if epochs_without_improvement >= args.patience:
+                        LOGGER.info(
+                            "Early stopping after %d epochs without validation-loss improvement",
+                            args.patience,
+                        )
+                        break
+            load_model_weights(model, staged_checkpoint, strict=True, class_map=index_to_gloss)
+            save_class_map(index_to_gloss, staged_map)
     finally:
         train_dataset.close()
         val_dataset.close()

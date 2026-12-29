@@ -1,7 +1,6 @@
 """Compare stored held-out features and fresh video extraction, without training."""
 
 import argparse
-import json
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -13,6 +12,8 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+from asl_stereo.artifact_io import read_artifacts
+from asl_stereo.artifact_validation import compact_labels, check_report, read_json
 from asl_stereo.models import InferenceEngine, SignSequenceClassifier
 from asl_stereo.models.checkpoint import load_class_map
 from asl_stereo.models.feature_alignment import align_feature_window
@@ -43,23 +44,28 @@ def check_inputs(run: Path, cmap: dict[int, str], signs: set[str]) -> None:
     unknown = sorted(signs - set(cmap.values()))
     if unknown:
         raise ValueError(f"Signs not in {run / 'class_map.json'}: {', '.join(unknown)}")
-    with h5py.File(run / "dataset.h5", "r") as h:
+    with read_artifacts(run / "dataset.h5"), h5py.File(run / "dataset.h5", "r") as h:
         missing = [key for key in DATASET_KEYS if key not in h]
         if missing:
             raise ValueError(
                 f"{run / 'dataset.h5'} is not a compact dataset: missing {', '.join(missing)}"
             )
-        labels = set(map(int, np.unique(h["labels"][:])))
-    if not labels <= set(cmap):
-        raise ValueError(
-            f"{run / 'dataset.h5'} has labels that are not in {run / 'class_map.json'}"
-        )
+        compact_labels(h, cmap)
 
 
 def main() -> int:
     args = build_parser().parse_args()
     torch.set_num_threads(1)
     run = args.run_dir
+    try:
+        with read_artifacts(*(run / name for name in RUN_FILES)):
+            return _diagnose(args, run)
+    except (OSError, ValueError) as error:
+        print(f"Cannot start: {error}", file=sys.stderr)
+        return 1
+
+
+def _diagnose(args, run):
     missing = [str(run / name) for name in RUN_FILES if not (run / name).is_file()]
     if missing:
         print("Missing experiment files:\n  " + "\n  ".join(missing), file=sys.stderr)
@@ -68,8 +74,13 @@ def main() -> int:
     try:
         cmap = load_class_map(run / "class_map.json")
         check_inputs(run, cmap, wanted)
-        report = json.loads((run / "evaluation_metrics.json").read_text(encoding="utf-8"))
+        report = read_json(run / "evaluation_metrics.json")
+        check_report(report, cmap, dataset=run / "dataset.h5", checkpoint=run / "best_model.pth")
         heldout = set(map(str, report["split_summary"]["test"]["video_ids"]))
+        with h5py.File(run / "dataset.h5", "r") as dataset:
+            videos = set(dataset["video_ids"].asstr()[:])
+        if not heldout or not heldout <= videos:
+            raise ValueError("Evaluation membership differs from dataset")
         engine = InferenceEngine(
             SignSequenceClassifier(len(cmap), align_features=True),
             cmap,

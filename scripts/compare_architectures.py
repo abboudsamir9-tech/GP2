@@ -9,9 +9,7 @@ experiment, including after interruption: further test use needs a new decision.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import os
 import random
 import sys
 import time
@@ -26,7 +24,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
+from asl_stereo.artifact_validation import check_checkpoint_map, read_json, file_digest as sha256
 from asl_stereo.dataset.comparison_protocol import freeze_existing_partitions, load_partition
+from asl_stereo.artifact_io import read_artifacts, reading, staged_outputs, validate_output_paths
 from asl_stereo.models.checkpoint import load_checkpoint, load_class_map, save_training_checkpoint
 from asl_stereo.models.comparison import MODEL_SPECS, build_comparison_model
 from scripts.train_classifier import (
@@ -58,15 +58,8 @@ def select_validation_winner(candidates: list[dict]) -> dict:
 
 
 def _write_json(path: Path, value: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    os.replace(temporary, path)
-
-
-def sha256(path: Path) -> str:
-    with path.open("rb") as handle:
-        return hashlib.file_digest(handle, "sha256").hexdigest()
+    with staged_outputs(path) as (staged,):
+        staged.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
 def train_candidate(name, train_data, val_data, class_map, output_dir, *,
@@ -107,7 +100,7 @@ def train_candidate(name, train_data, val_data, class_map, output_dir, *,
             best_f1, best_epoch, best_metrics, bad_epochs = metrics["macro_f1"], epoch, metrics, 0
             save_training_checkpoint(model, checkpoint, num_classes=len(class_map), window_size=45,
                                      feature_dim=138, epoch=epoch, best_val_acc=metrics["accuracy"],
-                                     model_type=MODEL_SPECS[name]["architecture"])
+                                     model_type=MODEL_SPECS[name]["architecture"], class_map=class_map)
         else:
             bad_epochs += 1
         print(f"[{name} {epoch:02d}/{epochs}] train loss={train_loss:.4f} | val loss={val_loss:.4f} "
@@ -121,6 +114,7 @@ def train_candidate(name, train_data, val_data, class_map, output_dir, *,
             "history": history, "training_seconds": time.perf_counter() - started}
 
 
+@reading("dataset_path", "membership_report", "metadata_csv", "class_map_path")
 def compare_architectures(dataset_path, membership_report, metadata_csv, class_map_path,
                           output_dir, report_path, *, epochs=60, patience=20, min_epochs=30,
                           seed=42, batch_size=8, feature_audit=None) -> dict:
@@ -128,20 +122,29 @@ def compare_architectures(dataset_path, membership_report, metadata_csv, class_m
         raise FileExistsError("Comparison report already exists; refusing another test evaluation")
     if epochs < 1 or patience < 1 or not 1 <= min_epochs <= epochs:
         raise ValueError("invalid epoch/early-stopping schedule")
+    validate_output_paths(
+        report_path, *(output_dir / f"model_{name}.pth" for name in MODEL_SPECS),
+        inputs=(dataset_path, membership_report, metadata_csv, class_map_path),
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
     if any((output_dir / f"model_{name}.pth").exists() for name in MODEL_SPECS):
         raise FileExistsError("Candidate checkpoints already exist; use a fresh experiment directory")
     torch.set_num_threads(1)
     torch.use_deterministic_algorithms(True)
-    partitions, digest = freeze_existing_partitions(dataset_path, membership_report, metadata_csv)
     class_map = load_class_map(class_map_path)
+    partitions, digest = freeze_existing_partitions(dataset_path, membership_report, metadata_csv, class_map)
+    if feature_audit:
+        if feature_audit.get("split_membership_sha256") != digest:
+            raise ValueError("Feature audit membership differs from comparison inputs")
+        if feature_audit.get("class_order") != list(class_map.values()) or feature_audit.get("dataset_sha256") != sha256(dataset_path):
+            raise ValueError("Unverified feature audit vocabulary or generation. Regenerate the feature audit.")
     production = [PROJECT_ROOT / "weights" / name for name in ("best_model.pth", "optimized_model.pt")]
     original_hashes = {str(path): sha256(path) for path in production if path.is_file()}
     train_data = load_partition(dataset_path, partitions["train"])
     val_data = load_partition(dataset_path, partitions["val"])
     if any(set(values[1].tolist()) != set(class_map) for values in (train_data, val_data)):
         raise ValueError("all glosses must be represented in training and validation")
-    report = {"protocol": {
+    report = {"class_order": list(class_map.values()), "protocol": {
         "selection": "validation_video_macro_f1_only", "tie_break": "fewest_parameters",
         "test_feature_reads_before_selection": 0, "test_evaluation_count": 0,
         "split_membership_sha256": digest, "split_regenerated": False,
@@ -177,7 +180,13 @@ def compare_architectures(dataset_path, membership_report, metadata_csv, class_m
     report["protocol"]["selected_checkpoint_sha256"] = winner["checkpoint_sha256"]
     _write_json(report_path, report)
     model = build_comparison_model(winner["name"], len(class_map)).cpu()
-    model.load_state_dict(load_checkpoint(winner["checkpoint"])["model_state_dict"], strict=True)
+    selected = Path(winner["checkpoint"])
+    with read_artifacts(selected):
+        if sha256(selected) != winner["checkpoint_sha256"]:
+            raise ValueError("Selected comparison checkpoint changed")
+        payload = load_checkpoint(selected)
+        check_checkpoint_map(payload, selected, class_map)
+        model.load_state_dict(payload["model_state_dict"], strict=True)
     test_features, test_labels, test_videos = load_partition(dataset_path, partitions["test"])
     report["split_summary"]["test"]["windows_per_gloss"] = {
         gloss: int(np.count_nonzero(test_labels == index)) for index, gloss in class_map.items()}
@@ -213,12 +222,17 @@ def main() -> int:
     parser.add_argument("--class-map", type=Path, default=PROJECT_ROOT / "configs/class_map.json")
     parser.add_argument("--output-dir", type=Path, default=PROJECT_ROOT / "artifacts/model_comparison")
     parser.add_argument("--report-out", type=Path, default=PROJECT_ROOT / "reports/model_comparison.json")
-    parser.add_argument("--feature-audit", type=Path, default=PROJECT_ROOT / "reports/feature_alignment_audit.json")
+    parser.add_argument("--feature-audit", type=Path)
     parser.add_argument("--epochs", type=int, default=60)
     parser.add_argument("--patience", type=int, default=20)
     parser.add_argument("--min-epochs", type=int, default=30)
     args = parser.parse_args()
-    audit = json.loads(args.feature_audit.read_text(encoding="utf-8")) if args.feature_audit.is_file() else None
+    audit_path = args.feature_audit or PROJECT_ROOT / "reports/feature_alignment_audit.json"
+    with read_artifacts(audit_path):
+        audit = read_json(audit_path) if args.feature_audit or audit_path.is_file() else None
+        if audit and "dataset_sha256" not in audit and args.feature_audit is None:
+            print("Ignoring unbound legacy optional feature audit. Regenerate it to include it.")
+            audit = None
     compare_architectures(args.dataset_h5, args.membership_report, args.metadata_csv, args.class_map,
                           args.output_dir, args.report_out, epochs=args.epochs, patience=args.patience,
                           min_epochs=args.min_epochs, feature_audit=audit)

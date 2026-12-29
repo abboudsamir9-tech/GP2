@@ -15,7 +15,7 @@ SOURCE_ROOT = PROJECT_ROOT / "src"
 if str(SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(SOURCE_ROOT))
 
-from asl_stereo.contracts import FEATURE_COUNT
+from asl_stereo.artifact_io import validate_output_paths
 from asl_stereo.dataset import (
     ASLCitizenReader,
     BatchFeatureExtractor,
@@ -60,6 +60,7 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s | %(levelname)s | %(message)s",
     )
     args = build_parser().parse_args(argv)
+    validate_output_paths(args.output_h5, inputs=(args.metadata_csv,))
     reader = ASLCitizenReader(args.metadata_csv, args.raw_dir)
     partitions = partition_by_signer(reader.metadata_df, seed=args.seed)
     glosses = sorted(str(value) for value in reader.metadata_df["gloss_label"].unique())
@@ -99,16 +100,14 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 )
 
-            if feature_chunks:
-                features = np.ascontiguousarray(
-                    np.concatenate(feature_chunks, axis=0), dtype=np.float32
+            if not feature_chunks:
+                raise RuntimeError(
+                    f"No valid feature windows in {partition_name}; dataset was not published"
                 )
-                labels = np.concatenate(label_chunks).astype(np.int64, copy=False)
-            else:
-                features = np.empty(
-                    (0, args.window_size, FEATURE_COUNT), dtype=np.float32
-                )
-                labels = np.empty(0, dtype=np.int64)
+            features = np.ascontiguousarray(
+                np.concatenate(feature_chunks, axis=0), dtype=np.float32
+            )
+            labels = np.concatenate(label_chunks).astype(np.int64, copy=False)
             partition_features[partition_name] = features
             partition_labels[partition_name] = labels
             statistics[partition_name] = {

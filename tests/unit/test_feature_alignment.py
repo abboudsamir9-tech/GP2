@@ -100,6 +100,7 @@ def test_checkpoint_and_export_preserve_alignment_for_left_only_inputs(tmp_path)
     torch.set_num_threads(1)
     source = SignSequenceClassifier(5, projection_features=16, hidden_size=16).eval()
     path = save_training_checkpoint(source, tmp_path / "best.pth", num_classes=5,
+                                    class_map={i: str(i) for i in range(5)},
                                     window_size=45, feature_dim=138, epoch=1, best_val_acc=0.8)
     eager, metadata = load_fp32_classifier(path)
     assert eager.feature_alignment_enabled
@@ -143,6 +144,7 @@ def test_training_loads_test_once_after_selection_and_export(tmp_path, monkeypat
 
     data, membership, metadata, vocabulary = _comparison_fixture(tmp_path)
     original_hash = run.sha256(data)
+    original_membership_hash = run.sha256(membership)
     monkeypatch.setattr(train, "PROJECT_ROOT", tmp_path)
     constructor = SignSequenceClassifier
     monkeypatch.setattr(run, "SignSequenceClassifier", lambda count, **kwargs:
@@ -154,19 +156,23 @@ def test_training_loads_test_once_after_selection_and_export(tmp_path, monkeypat
 
     def tracked_load(path, part):
         if part.name == "test":
-            report = json.loads(membership.read_text())
+            report = json.loads((tmp_path / "run/run_report.json").read_text())
             assert report["status"] == "single_test_evaluation_started"
             assert exported == [True]
             assert report["protocol"]["test_evaluation_count"] == 0
+            assert run.sha256(membership) == original_membership_hash
         reads.append(part.name)
         return original_load(path, part)
 
     def synthetic_export(path, class_map, destination):
         model, _ = load_fp32_classifier(path)
-        torch.jit.save(torch.jit.script(model), str(destination))
-        report_path = tmp_path / "reports/quantization_benchmark.json"
-        report_path.parent.mkdir(exist_ok=True)
-        report_path.write_text(json.dumps({"latency_gate_passed": True}))
+        export_torchscript(quantize_dynamic_model(model), destination, moving_left_window(),
+                           class_map=json.loads(class_map.read_text()))
+        report_path = destination.with_name("quantization_benchmark.json")
+        report_path.write_text(json.dumps({
+            "latency_gate_passed": True, "source_sha256": run.sha256(path),
+            "export_sha256": run.sha256(destination),
+        }))
         exported.append(True)
 
     monkeypatch.setattr(run, "load_partition", tracked_load)

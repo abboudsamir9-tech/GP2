@@ -76,7 +76,7 @@ def test_wrist_elevation_propagates_gradients_to_wrist_and_shoulders() -> None:
 
 
 def test_training_defaults_use_sixty_epochs_and_twenty_epoch_patience() -> None:
-    args = train_classifier.build_parser().parse_args([])
+    args = train_classifier.build_parser().parse_args(["--output-weights", "artifacts/run/best_model.pth"])
 
     assert args.epochs == 60
     assert args.patience == 20
@@ -199,6 +199,7 @@ def test_training_auto_optimization_uses_selected_checkpoint(monkeypatch, tmp_pa
     assert command[command.index("--input-weights") + 1] == str(checkpoint)
     assert command[command.index("--output-model") + 1] == str(optimized)
     assert command[command.index("--class-map") + 1] == str(class_map)
+    assert command[command.index("--report-out") + 1] == str(tmp_path / "quantization_benchmark.json")
     assert kwargs["check"] is True
     assert kwargs["env"]["OMP_NUM_THREADS"] == "1"
     assert kwargs["env"]["MKL_NUM_THREADS"] == "1"

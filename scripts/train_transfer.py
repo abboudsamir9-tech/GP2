@@ -4,9 +4,7 @@ Place in GP2/scripts/. Outputs are isolated until explicitly deployed.
 
 import argparse
 import itertools
-import json
 import random
-import shutil
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,12 +18,16 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
+from asl_stereo.artifact_io import read_artifacts, require_new_model_outputs, write_report
 from asl_stereo.dataset.grouped_windows import load_grouped_windows
 from asl_stereo.models import SignSequenceClassifier
 from asl_stereo.models.checkpoint import (
-    load_class_map,
+    load_class_map, load_checkpoint,
+    save_class_map,
     save_training_checkpoint,
 )
+from asl_stereo.artifact_validation import file_digest, check_checkpoint_map
+from scripts.training_artifacts import evaluation_model, prior_report
 from scripts.train_classifier import (
     SequenceDataset,
     build_evaluation_report,
@@ -64,17 +66,27 @@ def main():
     if args.epochs < 1:
         raise ValueError("epochs must be positive")
     out = args.run_dir.resolve()
+    require_new_model_outputs(out)
     source = args.source_dir.resolve()
     old = args.old_dir.resolve()
     if out.exists():
         raise FileExistsError(f"Run directory already exists: {out}; use a new --run-dir")
+    with read_artifacts(
+        source / "dataset.h5", source / "class_map.json", old / "class_map.json",
+        old / "evaluation_metrics.json", old / "weights/best_model.pth", old / "best_model.pth",
+    ):
+        return _train(args, out, source, old)
+
+
+def _train(args, out, source, old):
     cmap = load_class_map(source / "class_map.json")
     old_map = load_class_map(old / "class_map.json")
-    old_report = json.loads((old / "evaluation_metrics.json").read_text(encoding="utf-8-sig"))
     old_checkpoint = old / "weights" / "best_model.pth"
     if not old_checkpoint.is_file():
         old_checkpoint = old / "best_model.pth"
-    ckpt = torch.load(old_checkpoint, map_location="cpu", weights_only=True)
+    old_report = prior_report(old, old_map, checkpoint=old_checkpoint)
+    ckpt = load_checkpoint(old_checkpoint)
+    check_checkpoint_map(ckpt, old_checkpoint, old_map)
     if (
         ckpt["num_classes"] != len(old_map)
         or ckpt["feature_alignment"] != "dominant_right_neutral_prefix_v1"
@@ -82,7 +94,7 @@ def main():
         raise ValueError("Old checkpoint is not the expected aligned five-word model")
     if set(old_map.values()) != {"BYE", "HELLO", "NO", "THANK YOU", "YES"}:
         raise ValueError("Old vocabulary does not match the five original words")
-    if list(cmap.values()) != EXPECTED and [cmap[i] for i in sorted(cmap)] != EXPECTED:
+    if list(cmap.values()) != EXPECTED:
         raise ValueError(f"Expected {EXPECTED}, got {cmap}")
     data = load_grouped_windows(
         source / "dataset.h5", metadata_csv=ROOT / "data" / "data.csv", class_map=cmap
@@ -141,8 +153,11 @@ def main():
         raise ValueError("Cannot create a valid split while preserving original signer roles")
     split = SimpleNamespace(**best_split)
     out.mkdir(parents=True)
-    shutil.copy2(source / "class_map.json", out / "class_map.json")
+    save_class_map(cmap, out / "class_map.json")
     report = {
+        "status": "training",
+        "audit": {"dataset_sha256_before": file_digest(source / "dataset.h5")},
+        "class_order": list(cmap.values()),
         "split_summary": {},
         "history": [],
         "protocol": {
@@ -162,11 +177,9 @@ def main():
         }
 
     def save_report():
-        (out / "evaluation_metrics.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+        write_report(out / "evaluation_metrics.json", report)
 
     checkpoint = out / "best_model.pth"
-    if checkpoint.exists() or (out / "evaluation_metrics.json").exists():
-        raise FileExistsError("Existing training run found; use a separate run directory.")
     random.seed(42)
     np.random.seed(42)
     torch.manual_seed(42)
@@ -251,7 +264,9 @@ def main():
                 feature_dim=138,
                 epoch=epoch,
                 best_val_acc=metrics["test_accuracy"],
+                class_map=cmap,
             )
+            report["protocol"]["selected_checkpoint_sha256"] = file_digest(checkpoint)
             report["best_checkpoint_epoch"] = epoch
             report["best_validation_per_class"] = metrics["per_class"]
         else:
@@ -278,7 +293,7 @@ def main():
         ],
         check=True,
     )
-    scripted = torch.jit.load(str(out / "optimized_model.pt"), map_location="cpu").eval()
+    scripted = evaluation_model(out, cmap, report)
     y, scores = predict_test_windows(scripted, loader(split.test))
     report.update(build_evaluation_report(y, scores, data.video_ids[split.test], cmap))
     report["macro_f1"] = macro_f1_from_report(report)
