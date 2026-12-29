@@ -18,7 +18,8 @@ import numpy.typing as npt
 from asl_stereo.contracts import JOINT_COUNT, TimestampedFrame
 from asl_stereo.contracts.frames import FRAME_FRESHNESS_NS, frame_origin_ns
 
-from .windows import POSE_JOINT_SLICE, active_frame_mask
+from .pipeline import PreprocessingConfig
+from .windows import LEFT_HAND_JOINT_SLICE, POSE_JOINT_SLICE, RIGHT_HAND_JOINT_SLICE, active_frame_mask
 
 # Fewer active frames than this is a flicker or a hand passing by, not a sign.
 # Live recordings around 20 FPS can contain valid six- or seven-frame signs.
@@ -30,6 +31,21 @@ MIN_GESTURE_FRAMES = 6
 END_PATIENCE_FRAMES = 8
 # Safety limit for hands that never leave the picture (4.5 s at 20 FPS).
 MAX_GESTURE_FRAMES = 90
+_MIN_SHOULDER_SPAN = PreprocessingConfig().normalization_epsilon
+
+
+def _observed_hands_down(frame: npt.NDArray[np.float32]) -> bool:
+    """Only the extractor's two absence encodings and a usable pose count."""
+    pose = frame[POSE_JOINT_SLICE]
+    if not np.isfinite(pose).all():
+        return False
+    shoulders = pose[:2].astype(np.float64)
+    if np.linalg.norm(shoulders[0] - shoulders[1]) < _MIN_SHOULDER_SPAN:
+        return False
+    return all(
+        np.isnan(hand).all() or (hand == 0).all()
+        for hand in (frame[LEFT_HAND_JOINT_SLICE], frame[RIGHT_HAND_JOINT_SLICE])
+    )
 
 
 class GestureState(Enum):
@@ -68,6 +84,7 @@ class GestureSegmenter:
         self._capture_roles: tuple[str, ...] = ()
         self._last_capture_ns: int | None = None
         self._capture_floor_ns = 0
+        self._triangulated = False
 
     @property
     def state(self) -> GestureState:
@@ -88,7 +105,13 @@ class GestureSegmenter:
             self._capture_floor_ns = now_ns
             self._last_capture_ns = None
 
-    def accept_capture(self, *frames: TimestampedFrame, side_generation: int = 0) -> bool:
+    @property
+    def recording_front(self) -> bool:
+        return self._state is GestureState.RECORDING and not self._triangulated
+
+    def accept_capture(
+        self, *frames: TimestampedFrame, side_generation: int = 0, triangulated: bool = False,
+    ) -> bool:
         """Admit ordered, already freshness-checked observations for segmentation.
 
         Use the existing host freshness interval as a discontinuity bound.
@@ -117,22 +140,31 @@ class GestureSegmenter:
                         or frame.timestamp_ns - old_stamp >= FRAME_FRESHNESS_NS):
                     discontinuity = True
             records[frame.camera_id] = record
-        if discontinuity:
+        if discontinuity or (
+            self._state is GestureState.RECORDING and self._triangulated != triangulated
+        ):
             self.interrupt()
+        self._triangulated = triangulated
         self._capture_records.update(records)
         self._capture_roles = roles
         self._last_capture_ns = min(frame.timestamp_ns for frame in frames)
         return True
 
-    def append(self, landmarks: npt.ArrayLike) -> npt.NDArray[np.float32] | None:
+    def append(
+        self, landmarks: npt.ArrayLike, *, hand_candidate: bool = False,
+    ) -> npt.NDArray[np.float32] | None:
         """Add one frame; return the finished clip ``(T, 46, 3)`` or ``None``."""
         frame = np.array(landmarks, dtype=np.float32, copy=True)
         if frame.shape != (JOINT_COUNT, 3):
             raise ValueError(f"landmarks must have shape ({JOINT_COUNT}, 3)")
         # Infinity is never a real coordinate; treat it as "not tracked".
-        frame[np.isinf(frame)] = np.nan
+        infinite = np.isinf(frame)
+        frame[infinite] = np.nan
         active = bool(active_frame_mask(frame[np.newaxis])[0])
-        observed_absence = not active and bool(np.isfinite(frame[POSE_JOINT_SLICE]).all())
+        observed_absence = (
+            self._state is not GestureState.WAITING and not active
+            and not hand_candidate and not infinite.any() and _observed_hands_down(frame)
+        )
 
         if self._state is GestureState.LOWER_HANDS:
             self._missing_run = self._missing_run + 1 if observed_absence else 0

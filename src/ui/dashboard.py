@@ -41,13 +41,14 @@ from asl_stereo.landmarks import PoseHandsExtractor, draw_asl_overlay
 from asl_stereo.models import InferenceEngine, SignSequenceClassifier
 from asl_stereo.models.checkpoint import ModelArtifactError, load_class_map
 from asl_stereo.models.feature_alignment import align_feature_window
+from asl_stereo.models.inference import InvalidModelOutput
 from asl_stereo.preprocessing import (
     GestureSegmenter,
     GestureState,
     PreprocessingPipeline,
     clip_feature_windows,
 )
-from asl_stereo.stereo import JointStatus, StereoCalibration, StereoMatcher
+from asl_stereo.stereo import StereoCalibration, StereoMatcher
 from asl_stereo.translation.confidence_filter import ConfidenceFilter
 
 from .qt_messages import map_telemetry, prediction_text
@@ -84,6 +85,17 @@ def _fresh_bgr(
     frame: TimestampedFrame | None, now_ns: int, max_age_ns: int = FRAME_FRESHNESS_NS,
 ) -> bool:
     return frame_is_fresh(frame, now_ns, max_age_ns) and _valid_bgr(frame.frame_buffer)
+
+
+def _append_observation(
+    segmenter: GestureSegmenter, coordinates: np.ndarray, extractor: PoseHandsExtractor,
+    side_extractor: PoseHandsExtractor | None = None,
+) -> np.ndarray | None:
+    """Keep coordinate-only sources compatible and pass through detector evidence."""
+    if (getattr(extractor, "last_hand_candidate", False)
+            or getattr(side_extractor, "last_hand_candidate", False)):
+        return segmenter.append(coordinates, hand_candidate=True)
+    return segmenter.append(coordinates)
 
 
 @dataclass(slots=True)
@@ -304,11 +316,25 @@ class PipelineWorker(QThread):
             PROJECT_ROOT / "weights" / "best_model.pth",
         ):
             try:
-                self.inference_engine = InferenceEngine(
+                engine = InferenceEngine(
                     SignSequenceClassifier(num_classes=len(class_map)),
                     class_map,
                     checkpoint_path=artifact,
                 )
+                if isinstance(engine.model, torch.jit.ScriptModule):
+                    # The first two scripted calls pay for profiling and graph
+                    # optimization. Run them here on the loader thread, before
+                    # capture starts, without entering the translation path.
+                    sample = torch.zeros(1, 45, 138, dtype=torch.float32)
+                    for _ in range(2):
+                        if self._stop_event.is_set():
+                            return
+                        try:
+                            engine.predict(sample)
+                        except InvalidModelOutput as error:
+                            raise ModelArtifactError(f"Invalid warm-up result: {error}") from error
+                    engine.last_latency_ms = None
+                self.inference_engine = engine
             except ModelArtifactError as error:
                 last_error = error
                 failures.append(f"{artifact}: {error}")
@@ -368,12 +394,15 @@ class PipelineWorker(QThread):
         reason = ""
         if frame.frame_buffer.shape[1::-1] != size:
             reason = f"Side camera {side_index} resolution differs from front camera"
-        elif calibration is None:
+        else:
             try:
-                calibration = StereoCalibration.for_camera_pair(
-                    PROJECT_ROOT / "configs" / "calibration_params.json",
-                    (front_index, side_index), size,
-                )
+                if calibration is None:
+                    calibration = StereoCalibration.for_camera_pair(
+                        PROJECT_ROOT / "configs" / "calibration_params.json",
+                        (front_index, side_index), size,
+                    )
+                elif calibration.source_path is not None or calibration.camera_pair is not None:
+                    calibration.check_pair((front_index, side_index), size)
             except FileNotFoundError:
                 reason = "Stereo calibration unavailable: calibration_params.json missing"
             except (OSError, ValueError, TypeError, OverflowError, np.linalg.LinAlgError) as error:
@@ -827,6 +856,20 @@ class PipelineWorker(QThread):
             return
         with self._resource_lock:
             side_generation = self._side_generation
+        size = matcher.calibration.image_size
+        if size is not None and any(
+            view.frame_buffer.shape[1::-1] != size for view in (pair.front, pair.side)
+        ):
+            # accept_capture sees the role change and interrupts once, so
+            # persistent mismatches can still produce complete front signs.
+            with self._resource_lock:
+                changed = self._fallback_reason != "Camera resolution changed"
+            if side_camera is not None and changed:
+                self._lose_side(side_camera, "Camera resolution changed", keep_preview=True)
+            self._process_single_frame(
+                pair.front, front_extractor, preprocessor, segmenter, frame_count, fps_started,
+            )
+            return
         front_landmarks = front_extractor.process(
             pair.front.frame_buffer,
             timestamp_ns=pair.front.timestamp_ns,
@@ -868,16 +911,21 @@ class PipelineWorker(QThread):
             side_camera is not None and not self._side_is_current(side_camera)
         ):
             return
-        if not segmenter.accept_capture(pair.front, pair.side, side_generation=side_generation):
+        # A front-only sign can finish in its original space. Losing metric
+        # coordinates mid-sign instead requires interruption and rearming.
+        triangulated = fused.metric_for_recognition and not segmenter.recording_front
+        if not segmenter.accept_capture(
+            pair.front, pair.side, side_generation=side_generation, triangulated=triangulated,
+        ):
             return
+        coordinates = fused.coordinates if triangulated else front_landmarks.coordinates
         confidence = self._classify_gesture(
-            segmenter.append(fused.coordinates),
+            _append_observation(segmenter, coordinates, front_extractor, side_extractor),
             preprocessor,
             timestamp_ns=max(pair.front.timestamp_ns, pair.side.timestamp_ns),
         )
 
         fps = self._record_extraction()
-        triangulated = any(status is JointStatus.TRIANGULATED for status in fused.statuses)
         tracking = bool(front_landmarks.hand_presence.any())
         self._publish_telemetry(
             {
@@ -922,7 +970,7 @@ class PipelineWorker(QThread):
             self._side_overlay_camera = None
 
         confidence = self._classify_gesture(
-            segmenter.append(landmarks.coordinates),
+            _append_observation(segmenter, landmarks.coordinates, front_extractor),
             preprocessor,
             timestamp_ns=frame.timestamp_ns,
         )
@@ -1020,9 +1068,13 @@ class PipelineWorker(QThread):
         tensor = torch.from_numpy(windows)
         if getattr(self.inference_engine, "feature_alignment_enabled", False):
             tensor = align_feature_window(tensor)
-        results = [
-            self.inference_engine.predict(window.unsqueeze(0)) for window in tensor
-        ]
+        try:
+            results = [
+                self.inference_engine.predict(window.unsqueeze(0)) for window in tensor
+            ]
+        except InvalidModelOutput as error:
+            LOGGER.warning("Ignoring gesture with invalid model output: %s", error)
+            return self._last_confirmed_confidence
         probabilities = np.mean([result.probabilities for result in results], axis=0)
         latency_ms = float(sum(result.latency_ms for result in results))
         self._last_inference_latency_ms = latency_ms

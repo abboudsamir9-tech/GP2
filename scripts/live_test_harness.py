@@ -367,16 +367,22 @@ def run(
                 calibration = StereoCalibration.from_default(
                     PROJECT_ROOT / "configs" / "calibration_params.json"
                 )
-            except (OSError, ValueError) as error:
+            except (OSError, ValueError, TypeError, OverflowError, np.linalg.LinAlgError) as error:
                 print(f"[WARNING] Stereo calibration unavailable: {error}", flush=True)
             if not calibration.available:
                 print("[WARNING] Stereo calibration missing. Entering single-camera mode.", flush=True)
             else:
                 try:
-                    side, _, first_side = _open_camera(
+                    side, selected_side, first_side = _open_camera(
                         stack, side_index, camera_id="side", excluded={selected_front}
                     )
-                except RuntimeError as error:
+                    calibration.check_pair((selected_front, selected_side), first_front.frame_buffer.shape[1::-1])
+                    if first_side.frame_buffer.shape[1::-1] != calibration.image_size:
+                        raise ValueError("side resolution differs from calibration")
+                except (RuntimeError, ValueError) as error:
+                    if side is not None:
+                        _stop_camera(side)
+                        side = first_side = None
                     print(f"[WARNING] {error}. Entering single-camera mode.", flush=True)
         state = LiveState(side_camera=side)
         stop_event = threading.Event()
@@ -418,6 +424,7 @@ def _vision_loop(
                 align_features=bool(getattr(engine, "feature_alignment_enabled", False)),
             )
             matcher = StereoMatcher(calibration, fallback_scope="frame")
+            previous_metric = None
             synchronizer = Synchronizer(monotonic_ns=time.monotonic_ns)
             last_frame_time = time.monotonic()
             last_pair_time = last_frame_time
@@ -522,14 +529,24 @@ def _vision_loop(
                         state.extraction_fps = fps
                     coordinates = front_landmarks.coordinates
                     fusion_started = time.perf_counter()
-                    if calibration.available:
-                        coordinates = matcher.match(
+                    metric = False
+                    if calibration.available and all(
+                        view.frame_buffer.shape[1::-1] == calibration.image_size
+                        for view in (pair.front, pair.side)
+                    ):
+                        fused = matcher.match(
                             _normalized_to_pixels(coordinates, pair.front.frame_buffer.shape),
                             _normalized_to_pixels(
                                 side_landmarks.coordinates, pair.side.frame_buffer.shape
                             ),
                             front_fallback=coordinates,
-                        ).coordinates
+                        )
+                        metric = fused.metric_for_recognition
+                        if metric:
+                            coordinates = fused.coordinates
+                    if previous_metric is not None and previous_metric != metric:
+                        buffer.reset()
+                    previous_metric = metric
                     fusion_ms = (time.perf_counter() - fusion_started) * 1000.0
                     if not all(
                         frame_is_fresh(record, time.monotonic_ns()) for record in (pair.front, pair.side)

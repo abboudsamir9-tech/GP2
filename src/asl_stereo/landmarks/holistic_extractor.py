@@ -131,6 +131,7 @@ class PoseHandsExtractor:
         self._tracker_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="asl-track")
         self._last_results: RestrictedPoseHandsResults | None = None
         self._hand_seen = np.zeros(2, dtype=bool)
+        self.last_hand_candidate = False
         self._closed = False
         self._last_timings: ExtractionTimings | None = None
 
@@ -180,6 +181,9 @@ class PoseHandsExtractor:
         hands_future = self._tracker_pool.submit(_timed_tracker_process, self.hand_tracker, rgb)
         pose_results, pose_ms = pose_future.result()
         hands_results, hands_ms = hands_future.result()
+        # A malformed candidate can become all NaN/zero below. It still rules
+        # out treating this observation as a confirmed hands-down boundary.
+        self.last_hand_candidate = bool(getattr(hands_results, "multi_hand_landmarks", None))
         coordinates = np.full((JOINT_COUNT, 3), np.nan, dtype=np.float32)
         hand_present = np.zeros(2, dtype=np.float32)
         upper_body = self._extract_upper_body(getattr(pose_results, "pose_landmarks", None), coordinates)
@@ -224,6 +228,7 @@ class PoseHandsExtractor:
         if self._closed:
             raise RuntimeError("extractor is closed")
         self._hand_seen[:] = False
+        self.last_hand_candidate = False
         self._last_results = None
         self._last_timings = None
 

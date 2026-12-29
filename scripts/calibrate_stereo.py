@@ -25,6 +25,8 @@ if str(SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(SOURCE_ROOT))
 
 from asl_stereo.capture import CameraWorker, Synchronizer
+from asl_stereo.contracts.frames import frame_is_fresh
+from asl_stereo.stereo import StereoCalibration
 
 LOGGER = logging.getLogger("asl_stereo.calibration")
 
@@ -68,6 +70,8 @@ class CalibrationSamples:
             raise ValueError("front checkerboard corners have an invalid shape")
         if side_corners.shape != (expected_count, 1, 2):
             raise ValueError("side checkerboard corners have an invalid shape")
+        if not np.isfinite([front_corners, side_corners]).all():
+            raise ValueError("checkerboard corners must be finite")
         if self.image_size is not None and image_size != self.image_size:
             raise ValueError("camera resolution changed during calibration")
         self.image_size = image_size
@@ -223,7 +227,8 @@ def export_calibration(
         "P_front": result.P_front.tolist(),
         "P_side": result.P_side.tolist(),
     }
-    json_output.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    StereoCalibration.from_export(payload)
+    json_output.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     np.savez_compressed(
         npz_output,
         P_front=result.P_front,
@@ -254,7 +259,7 @@ def run_interactive(args: argparse.Namespace) -> int:
         npt.NDArray[np.float32],
         tuple[int, int],
     ] | None = None
-    latest_pair_index: int | None = None
+    latest_pair = None
     last_captured_pair_index: int | None = None
     window_name = "ASL Stereo Calibration"
 
@@ -305,8 +310,9 @@ def run_interactive(args: argparse.Namespace) -> int:
                         front_corners,
                         side_corners,
                         image_size,
-                    ) if front_found and side_found else None
-                    latest_pair_index = pair.pair_index
+                    ) if (front_found and side_found and front_corners is not None
+                          and side_corners is not None) else None
+                    latest_pair = pair
                     latest_display = _compose_display(
                         front_view,
                         side_view,
@@ -319,18 +325,29 @@ def run_interactive(args: argparse.Namespace) -> int:
                 if latest_display is not None:
                     cv2.imshow(window_name, latest_display)
                 key = cv2.waitKey(1) & 0xFF
+                # The display or the keyboard wait may outlive the stream.
+                now = time.monotonic_ns()
+                if latest_pair is not None and not (
+                    front_camera.is_running and side_camera.is_running
+                    and frame_is_fresh(latest_pair.front, now)
+                    and frame_is_fresh(latest_pair.side, now)
+                ):
+                    latest_pair = latest_corners = None
+                    latest_display.fill(0)
+                    cv2.putText(latest_display, "Waiting for fresh synchronized views",
+                                (20, 45), cv2.FONT_HERSHEY_SIMPLEX, .7, (0, 180, 255), 2)
                 if key == ord("q"):
                     LOGGER.info("Calibration aborted; no artifacts were written")
                     return 1
                 if key == ord(" "):
-                    if latest_corners is None:
+                    if latest_corners is None or latest_pair is None:
                         LOGGER.warning("Snapshot rejected: checkerboard not found in both views")
-                    elif latest_pair_index == last_captured_pair_index:
+                    elif latest_pair.pair_index == last_captured_pair_index:
                         LOGGER.warning("Snapshot rejected: this synchronized pair is already saved")
                     else:
                         front_corners, side_corners, image_size = latest_corners
                         samples.add(front_corners, side_corners, image_size)
-                        last_captured_pair_index = latest_pair_index
+                        last_captured_pair_index = latest_pair.pair_index
                         LOGGER.info("Captured valid pair %d/%d", len(samples), args.min_pairs)
                 if key == ord("c"):
                     if len(samples) < args.min_pairs:

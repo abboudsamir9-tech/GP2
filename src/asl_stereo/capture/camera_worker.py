@@ -212,21 +212,24 @@ class CameraWorker:
                     capture = self._msmf_capture_factory(self.source)
                 if capture is None:
                     raise RuntimeError(f"unable to open camera source {self.source!r}")
-            with self._state_lock:
-                self._capture = capture
+            if self._stop_event.is_set():
+                return
             if not capture.isOpened():
                 raise RuntimeError(f"unable to open camera source {self.source!r}")
 
             # Backends may report this property as unsupported. The software
             # queue remains one slot, preserving bounded consumer latency.
             self._backend_name = str(getattr(capture, "getBackendName", lambda: "UNKNOWN")())
+            if self._stop_event.is_set():
+                return
             if self.resolution is not None or self.target_fps is not None:
-                backend_name = getattr(capture, "getBackendName", lambda: "")()
-                if backend_name != "MSMF":
+                if self._backend_name != "MSMF":
                     fourcc_property, mjpg_fourcc = _mjpg_property()
                     capture.set(fourcc_property, float(mjpg_fourcc))
                 else:
                     LOGGER.info("MSMF backend selected; skipping unsupported MJPG negotiation")
+            if self._stop_event.is_set():
+                return
             if self.target_fps is not None:
                 try:
                     capture.set(_fps_property(), self.target_fps)
@@ -237,6 +240,8 @@ class CameraWorker:
                         "Camera %r FPS negotiation failed; continuing at native rate: %s",
                         self.camera_id, error,
                     )
+            if self._stop_event.is_set():
+                return
             get_property = getattr(capture, "get", None)
             if callable(get_property):
                 try:
@@ -249,6 +254,8 @@ class CameraWorker:
                     reported_fps = 0.0
                 if np.isfinite(reported_fps) and reported_fps > 0:
                     self._actual_fps = reported_fps
+            if self._stop_event.is_set():
+                return
             if (self.target_fps is not None and self.target_fps > 30.0
                     and self._actual_fps is not None and self._actual_fps < self.target_fps - 0.5):
                 capture.set(_fps_property(), 30.0)
@@ -256,8 +263,14 @@ class CameraWorker:
                 width_property, height_property = _resolution_properties()
                 width, height = self.resolution
                 capture.set(width_property, float(width))
+                if self._stop_event.is_set():
+                    return
                 capture.set(height_property, float(height))
+            if self._stop_event.is_set():
+                return
             capture.set(_buffer_size_property(), 1.0)
+            if self._stop_event.is_set():
+                return
             if callable(get_property):
                 try:
                     import cv2
@@ -295,6 +308,14 @@ class CameraWorker:
                     )
                 time.sleep(0.02)
 
+            # Only streaming reads may need the emergency release helper.
+            # During negotiation and warm-up the producer exclusively owns
+            # the handle. A timed-out start must never race release() against
+            # a native property call. The finally block handles late returns.
+            with self._state_lock:
+                if self._stop_event.is_set():
+                    return
+                self._capture = capture
             self._ready_event.set()
             if self.warmup_frames:
                 del warmup_frame

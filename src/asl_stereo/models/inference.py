@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -19,6 +20,10 @@ from asl_stereo.translation.confidence_filter import ConfidenceFilter
 
 from asl_stereo.artifact_validation import parse_json
 from .checkpoint import ModelArtifactError, load_class_map, load_model_weights
+
+
+class InvalidModelOutput(ValueError):
+    """A window failed the model output contract and cannot participate in a vote."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,7 +186,7 @@ class InferenceEngine:
             raise ValueError("Weights-only restoration does not establish a vocabulary for inference")
         tensor = self._prepare_window(window)
         started = time.perf_counter()
-        with torch.no_grad():
+        with torch.inference_mode():
             output = self.model(tensor)
             if isinstance(output, tuple):
                 logits, probabilities = output
@@ -191,16 +196,26 @@ class InferenceEngine:
         latency_ms = (time.perf_counter() - started) * 1_000.0
         self.last_latency_ms = latency_ms
 
-        if logits.shape != (1, len(self.class_map)):
-            raise ValueError("model logits must have shape (1, num_classes)")
+        expected = (1, len(self.class_map))
+        if logits.shape != expected or probabilities.shape != expected:
+            raise InvalidModelOutput("model logits and probabilities must have shape (1, num_classes)")
+        if not torch.isfinite(logits).all():
+            raise InvalidModelOutput("model logits must be finite")
         probabilities = probabilities[0].detach().to("cpu", dtype=torch.float32)
+        # Invalid rows can cancel in the mean. Match the final filter's sum
+        # tolerance and reject the entire gesture before averaging any votes.
+        values = tuple(probabilities.tolist())
+        if not all(0.0 <= p <= 1.0 for p in values) or not math.isclose(
+            sum(values), 1.0, rel_tol=0.0, abs_tol=2e-5,
+        ):
+            raise InvalidModelOutput("expected a finite, normalized probability distribution")
         class_index = int(torch.argmax(probabilities).item())
         confidence = float(probabilities[class_index].item())
         return InferenceResult(
             predicted_gloss=self.class_map[class_index],
             class_index=class_index,
             confidence_score=confidence,
-            probabilities=tuple(float(value) for value in probabilities.tolist()),
+            probabilities=values,
             latency_ms=latency_ms,
         )
 
@@ -246,4 +261,4 @@ class InferenceEngine:
         return tensor.to(self.device, non_blocking=False)
 
 
-__all__ = ["InferenceEngine", "InferenceResult"]
+__all__ = ["InferenceEngine", "InferenceResult", "InvalidModelOutput"]

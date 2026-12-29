@@ -252,7 +252,9 @@ def capture_clips(
                 if not segmenter.accept_capture(frame):
                     continue
                 before = segmenter.state
-                clip = segmenter.append(landmarks.coordinates)
+                clip = segmenter.append(
+                    landmarks.coordinates, hand_candidate=getattr(extractor, "last_hand_candidate", False),
+                )
                 after = segmenter.state
                 if GestureState.RECORDING in (before, after):
                     stamps.append(frame.timestamp_ns)

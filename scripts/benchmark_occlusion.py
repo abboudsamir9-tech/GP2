@@ -32,6 +32,7 @@ from asl_stereo.models import (  # noqa: E402
 )
 from asl_stereo.preprocessing import PreprocessingPipeline  # noqa: E402
 from asl_stereo.stereo import (  # noqa: E402
+    JointStatus,
     StereoCalibration,
     StereoMatcher,
 )
@@ -187,6 +188,11 @@ def extract_video_tracks(
                 side_ok, side_frame = side_capture.read()
                 if not front_ok or not side_ok:
                     break
+                if matcher.calibration.available and any(
+                    frame.shape[1::-1] != matcher.calibration.image_size
+                    for frame in (front_frame, side_frame)
+                ):
+                    raise ValueError("video dimensions require matching JSON calibration")
                 baseline = baseline_extractor.process(front_frame, frame_index=frame_index)
                 proposed_front = front_extractor.process(front_frame, frame_index=frame_index)
                 side = side_extractor.process(side_frame, frame_index=frame_index)
@@ -385,6 +391,9 @@ def main() -> int:
     proposed_tracking = tracking_metrics(proposed)
     recovery = joint_recovery_rate(baseline, proposed, statuses)
     baseline_classification = classification_metrics(baseline, engine, gloss)
+    metric = np.any(statuses == JointStatus.TRIANGULATED.value, axis=1)
+    if metric.any() and not metric.all():
+        raise ValueError("cannot classify a sequence mixing stereo and front-only coordinates")
     proposed_classification = classification_metrics(proposed, engine, gloss)
     comparison_figure, trajectory_figure = create_figures(
         baseline, proposed, recovery, args.figures_dir

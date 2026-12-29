@@ -180,9 +180,10 @@ def test_front_continues_with_visible_reason(app, monkeypatch, tmp_path, case, r
 
 
 def test_calibration_checks_order_size_and_geometry(monkeypatch, tmp_path):
-    front, side = make_projection_matrices()
-    data = dict(front_camera_index=0, side_camera_index=1, image_size=[640, 480],
-                P_front=front, P_side=side)
+    from tests.unit.test_stereo_lenses import rig
+
+    data = rig()
+    front = data["P_front"]
     monkeypatch.setattr("asl_stereo.stereo.calibration._read_json", lambda _: data)
     path = tmp_path / "calibration_params.json"
     assert StereoCalibration.for_camera_pair(path, (0, 1), (640, 480)).available

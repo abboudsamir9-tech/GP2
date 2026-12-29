@@ -10,6 +10,7 @@ import numpy as np
 import numpy.typing as npt
 
 from asl_stereo.contracts import JOINT_COUNT
+from asl_stereo.contracts.landmarks import LEFT_HAND_SLICE, RIGHT_HAND_SLICE
 from asl_stereo.contracts.validation import readonly_view
 
 from .calibration import StereoCalibration
@@ -50,6 +51,20 @@ class StereoMatchResult:
         yield self.coordinates
         yield self.statuses
 
+    @property
+    def metric_for_recognition(self) -> bool:
+        """Keep one-handed signs on the verified front-only input distribution.
+
+        Reconstruction remains available for all visible points. A pose-only
+        observation can end a metric sign without changing its coordinate space.
+        """
+        pose = self.statuses[RIGHT_HAND_SLICE.stop:]
+        hands = self.statuses[:RIGHT_HAND_SLICE.stop]
+        return all(s is JointStatus.TRIANGULATED for s in pose) and (
+            all(s is JointStatus.TRIANGULATED for s in hands)
+            or all(s is JointStatus.MISSING for s in hands)
+        )
+
 
 class StereoMatcher:
     def __init__(
@@ -61,9 +76,9 @@ class StereoMatcher:
         fallback_scope: Literal["joint", "frame"] = "joint",
     ) -> None:
         self.calibration = calibration or StereoCalibration()
-        if min_ray_angle_degrees < 0.0 or min_ray_angle_degrees >= 180.0:
+        if not np.isfinite(min_ray_angle_degrees) or not 0 <= min_ray_angle_degrees < 180:
             raise ValueError("min_ray_angle_degrees must be in [0, 180)")
-        if max_reprojection_error < 0.0:
+        if not np.isfinite(max_reprojection_error) or max_reprojection_error < 0.0:
             raise ValueError("max_reprojection_error must be non-negative")
         if fallback_scope not in ("joint", "frame"):
             raise ValueError("fallback_scope must be 'joint' or 'frame'")
@@ -88,18 +103,37 @@ class StereoMatcher:
         fused = np.full((JOINT_COUNT, 3), np.nan, dtype=np.float32)
         errors = np.full(JOINT_COUNT, np.nan, dtype=np.float32)
         statuses: list[JointStatus] = []
+        front_missing = _absent_hands(front)
+        side_missing = _absent_hands(side)
+        shared_absence = front_missing & side_missing
+        left, right = front[:, :2], side[:, :2]
+        if self.calibration.image_size is not None:
+            # Only measured pixels lie within the calibrated sensor area.
+            size = self.calibration.image_size
+            left = np.where((left >= 0) & (left < size), left, np.nan)
+            right = np.where((right >= 0) & (right < size), right, np.nan)
+        if self.calibration.lenses is not None:
+            front_lens, side_lens = self.calibration.lenses
+            left = front_lens.ideal_pixels(left)
+            right = side_lens.ideal_pixels(right)
 
         for joint_index in range(JOINT_COUNT):
+            if front_missing[joint_index]:
+                # Zero means never observed. NaN retains a tracking gap.
+                fused[joint_index] = front[joint_index]
+                statuses.append(JointStatus.MISSING)
+                continue
             front_full_valid = bool(np.isfinite(fallback[joint_index]).all())
-            front_2d_valid = bool(np.isfinite(front[joint_index, :2]).all())
-            side_2d_valid = bool(np.isfinite(side[joint_index, :2]).all())
+            front_2d_valid = bool(np.isfinite(left[joint_index]).all())
+            side_2d_valid = bool(np.isfinite(right[joint_index]).all())
 
-            if self.calibration.available and front_2d_valid and side_2d_valid:
+            if (self.calibration.available and not side_missing[joint_index]
+                    and front_2d_valid and side_2d_valid):
                 assert self.calibration.P_front is not None
                 assert self.calibration.P_side is not None
                 point, error = triangulate_dlt(
-                    front[joint_index, :2],
-                    side[joint_index, :2],
+                    left[joint_index],
+                    right[joint_index],
                     self.calibration.P_front,
                     self.calibration.P_side,
                 )
@@ -112,7 +146,7 @@ class StereoMatcher:
                     min_ray_angle_degrees=self.min_ray_angle_degrees,
                     max_reprojection_error=self.max_reprojection_error,
                 )
-                if not degenerate:
+                if not degenerate and np.all(np.abs(point) <= np.finfo(np.float32).max):
                     fused[joint_index] = point.astype(np.float32)
                     statuses.append(JointStatus.TRIANGULATED)
                     continue
@@ -124,17 +158,28 @@ class StereoMatcher:
                 statuses.append(JointStatus.MISSING)
 
         if self.fallback_scope == "frame" and any(
-            status is not JointStatus.TRIANGULATED for status in statuses
+            status is not JointStatus.TRIANGULATED and not absent
+            for status, absent in zip(statuses, shared_absence, strict=True)
         ):
             fallback_valid = np.isfinite(fallback).all(axis=1)
             fused[:] = np.nan
             fused[fallback_valid] = fallback[fallback_valid].astype(np.float32)
+            fused[front_missing] = front[front_missing]
+            fallback_valid[front_missing] = False
             statuses = [
                 JointStatus.FRONT_FALLBACK if valid else JointStatus.MISSING
                 for valid in fallback_valid
             ]
 
         return StereoMatchResult(fused, tuple(statuses), errors)
+
+
+def _absent_hands(points: np.ndarray) -> np.ndarray:
+    missing = np.zeros(JOINT_COUNT, dtype=bool)
+    for region in (LEFT_HAND_SLICE, RIGHT_HAND_SLICE):
+        hand = points[region]
+        missing[region] = (hand == 0).all() or np.isnan(hand).all()
+    return missing
 
 
 def _landmark_array(name: str, values: npt.ArrayLike) -> npt.NDArray[np.float64]:

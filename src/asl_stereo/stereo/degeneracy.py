@@ -44,7 +44,8 @@ def is_triangulation_degenerate(
         return True
     cosine = float(np.clip(np.dot(ray1, ray2) / (norm1 * norm2), -1.0, 1.0))
     angle_degrees = float(np.degrees(np.arccos(cosine)))
-    return angle_degrees < min_ray_angle_degrees
+    # Collinear rays also lose depth observability when facing one another.
+    return min(angle_degrees, 180.0 - angle_degrees) < min_ray_angle_degrees
 
 
 def camera_center(projection: npt.ArrayLike) -> npt.NDArray[np.float64]:

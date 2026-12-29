@@ -12,7 +12,7 @@ def triangulate_dlt(
     P1: npt.ArrayLike,
     P2: npt.ArrayLike,
 ) -> tuple[npt.NDArray[np.float64], float]:
-    """Reconstruct one 3D point and return mean two-view pixel error."""
+    """Use ideal pixels and K[R|t]. Return mean two-view ideal pixel error."""
     point1 = _image_point("p1", p1)
     point2 = _image_point("p2", p2)
     projection1 = _projection("P1", P1)
