@@ -29,8 +29,8 @@ from asl_stereo.preprocessing import PreprocessingPipeline, SlidingWindowBuffer 
 from asl_stereo.stereo import StereoCalibration, StereoMatcher  # noqa: E402
 
 WINDOW_TITLE = "ASL Live Test"
-CAPTURE_RESOLUTION = (1280, 720)
-DISPLAY_RESOLUTION = (640, 360)
+CAPTURE_RESOLUTION = (640, 480)
+DISPLAY_RESOLUTION = (640, 480)
 REQUESTED_FPS = 30.0
 INFERENCE_STRIDE = 6
 CAMERA_INDICES = (0, 1, 2)

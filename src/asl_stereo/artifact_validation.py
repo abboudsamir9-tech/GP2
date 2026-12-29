@@ -117,8 +117,9 @@ def check_report(report, mapping, *, dataset=None, checkpoint=None):
             raise ValueError(f"Evaluation report generation mismatch for {path}")
 
 
-# B05 provenance for the sole verified legacy checkpoint, independent of filename.
+# B05: only the two known 31-sign FP32 artifacts may use the legacy hash binding.
 VERIFIED_FP32 = "be4b3c2258a4edb5179d0c0a1628dfb141dc51c9310495cadcaf24fd9d3681f9"
+VERIFIED_ROBUST_FP32 = "a19e9a7adf2fd9f8251e9d8f608e477f30221af2f2eab04b61f69f90a3724003"
 VERIFIED_MAP = "2c2822c0e7d9fbe2647a28ade8f28246b9965e7445ff614bed44844bdc4a4cdd"
 
 
@@ -129,6 +130,6 @@ def check_checkpoint_map(checkpoint, path, mapping):
         return
     canonical = json.dumps({str(i): word for i, word in mapping.items()}, sort_keys=True)
     if (hashlib.sha256(canonical.encode()).hexdigest() != VERIFIED_MAP
-            or file_digest(path) != VERIFIED_FP32):
+            or file_digest(path) not in (VERIFIED_FP32, VERIFIED_ROBUST_FP32)):
         raise ValueError("Unverified FP32 vocabulary: missing embedded class map or verified provenance")
 

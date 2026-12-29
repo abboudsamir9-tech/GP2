@@ -6,7 +6,7 @@ same pose produces different numbers in a wide picture and in a narrow one.
 Frame rate matters too: 45 frames are 1.5 s at 30 FPS but 2.25 s at 20 FPS.
 
 Run this on the training videos and compare the result with the webcam used
-by the live application (1280x720, about 20-30 FPS).
+by the live application (640x480, requested 30 FPS).
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from pathlib import Path
 import cv2
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-WEBCAM_RESOLUTION = (1280, 720)
+WEBCAM_RESOLUTION = (640, 480)
 
 
 def summarize_videos(videos_dir: str | Path) -> dict[str, object]:

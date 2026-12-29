@@ -72,8 +72,9 @@ def main() -> int:
     if not cap.isOpened():
         print(f"Cannot open camera {args.camera}. Close the dashboard first.", file=sys.stderr)
         return 1
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    cap.set(cv2.CAP_PROP_FPS, 30.0)
     frames = []
     recording = False
     try:

@@ -50,9 +50,11 @@ except ImportError as error:
         "It was started from the old project, which does not have the sign segmenter."
     ) from error
 
-CAMERA_RESOLUTION = (1280, 720)  # same as the application
+CAMERA_RESOLUTION = (640, 480)  # same as the application
 CAMERA_FPS = 30.0
 DATASET_CANDIDATES = (
+    "artifacts/expanded_31_v2/dataset.h5",
+    "artifacts/expanded_31/dataset.h5",
     "artifacts/expanded_24_v3/dataset.h5",
     "artifacts/expanded_24/dataset.h5",
     "data/processed/asl_dataset.h5",

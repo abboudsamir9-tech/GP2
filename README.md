@@ -1,4 +1,4 @@
-﻿# GP2ASL: Live Sign-to-Text
+# GP2ASL: Live Sign-to-Text
 
 Graduation project (GP2), Department of Data Science, Princess Sumaya
 University for Technology.
@@ -164,8 +164,8 @@ the binding from authoritative labelled sources. Keep the vocabulary supplied
 by the run when moving its files.
 
 Inference and optimization require the model's embedded vocabulary. The
-verified legacy FP32 has a separate binding to the exact checkpoint hash
-and ordered 31-sign vocabulary. Other unbound weights can only be inspected
+two verified legacy FP32 files (original and robust) have separate exact
+checkpoint hash bindings to the same ordered 31-sign vocabulary. Other unbound weights can only be inspected
 or restored for tensor checks with `restore_only=True` on the inference
 engine. Prediction is disabled in that mode. Historical feature audits without
 a dataset digest and class order must be regenerated to accompany a new
@@ -181,16 +181,26 @@ The dataset contains 919 videos, of which 911 were usable, producing 996 feature
 
 | Metric | Value |
 |---|---|
-| Test accuracy (per video) | 76.81% (106 of 138) |
-| Macro-F1 | 0.7564 |
+| Test accuracy (per video) | 81.88% (113 of 138) |
+| Macro-F1 | 0.8150 |
 | Model size | 9.711 MB (FP32), 2.494 MB (INT8) |
-| Inference time (INT8, p95) | 3.433 ms |
+| Inference time (INT8, p95) | 3.766 ms |
+
+These are historical results for the robust weights, not a new evaluation of
+the integrated camera system. The test split was previously examined; the
+original model performed better on validation. The latest paired live trial
+favored robust (17/20 correctly accepted versus 13/20); FIND remains weak.
+The live capture request is 640x480 at 30 FPS (actual around 20 FPS in prior
+tests), with a six-active-frame gesture minimum and eight-frame end patience.
+Recalibrate both physical cameras at this resolution before enabling stereo.
+See INTEGRATION.md for verification and rollback instructions.
 
 ## Tests and code checks
 
 ```bash
 pip install ruff
-pytest          # unit tests
+python -m pip install -e . --no-deps  # subprocess tests must also find the package
+python -m pytest -q    # unit tests
 ruff check .    # code style
 ```
 

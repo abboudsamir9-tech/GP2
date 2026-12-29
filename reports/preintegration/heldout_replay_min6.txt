@@ -1,0 +1,306 @@
+Held-out dataset replay diagnostic
+Signs: FIND, LOOK FOR
+Existing held-out videos (not new independent test data); no webcam.
+Native and simulated 20 FPS; segmentation and whole-clip comparison.
+Confidence >= 40%; margin >= 15%.
+EOF is flushed with blank landmark frames; no fabricated video frames.
+No camera geometry change is simulated. No images or landmarks saved.
+BASELINE: C:\Users\nader\Downloads\GP2-dashboard-integration\GP2-dashboard-integration\weights\optimized_model.pt; SHA256 9a81993c536f5811655f3d0d751450f864fe4be7e372d335d779fc9df6fb4c1c
+ROBUST: C:\Users\nader\Downloads\GP2-dashboard-integration\GP2-dashboard-integration\artifacts\expanded_31_robust\optimized_model.pt; SHA256 2a324fa7336f15bbc7cc5978ab9d98505b52c419894dec8efe85b714b364cca5
+
+FIND | 1484186619960186
+  stored: 1 clip(s), 1 windows
+    clip 1 BASELINE: FIND 90.3%, margin 89.5%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: FIND 94.8%, margin 94.4%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  native: 960x540, 30.81 source FPS, 30.81 replay target, 48/48 sampled, 11 active
+  native-full: 1 clip(s), 1 windows
+    clip 1 BASELINE: FIND 90.3%, margin 89.5%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: FIND 94.8%, margin 94.4%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  native segment lengths: [13]
+  native-segmented: 1 clip(s), 1 windows
+    clip 1 BASELINE: FIND 90.3%, margin 89.5%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: FIND 94.8%, margin 94.4%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  slow: 960x540, 30.81 source FPS, 20.00 replay target, 31/48 sampled, 8 active
+  slow-full: 1 clip(s), 1 windows
+    clip 1 BASELINE: FIND 85.8%, margin 84.6%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: FIND 94.4%, margin 93.9%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  slow segment lengths: [9]
+  slow-segmented: 1 clip(s), 1 windows
+    clip 1 BASELINE: FIND 85.8%, margin 84.6%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: FIND 94.4%, margin 93.9%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+
+FIND | 7809584186980043
+  stored: 1 clip(s), 1 windows
+    clip 1 BASELINE: FIND 81.0%, margin 73.1%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: FIND 91.5%, margin 90.6%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  native: 640x480, 30.01 source FPS, 30.01 replay target, 43/43 sampled, 13 active
+  native-full: 1 clip(s), 1 windows
+    clip 1 BASELINE: FIND 81.0%, margin 73.1%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: FIND 91.5%, margin 90.6%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  native segment lengths: [14]
+  native-segmented: 1 clip(s), 1 windows
+    clip 1 BASELINE: FIND 81.0%, margin 73.1%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: FIND 91.5%, margin 90.6%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  slow: 640x480, 30.01 source FPS, 20.00 replay target, 28/43 sampled, 7 active
+  slow-full: 1 clip(s), 1 windows
+    clip 1 BASELINE: FIND 85.8%, margin 82.2%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: FIND 94.5%, margin 94.0%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  slow segment lengths: [7]
+  slow-segmented: 1 clip(s), 1 windows
+    clip 1 BASELINE: FIND 85.8%, margin 82.2%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: FIND 94.5%, margin 94.0%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+
+FIND | 8127260527741236
+  stored: 1 clip(s), 1 windows
+    clip 1 BASELINE: FIND 90.1%, margin 89.0%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: FIND 93.8%, margin 93.3%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  native: 640x480, 30.00 source FPS, 30.00 replay target, 63/63 sampled, 17 active
+  native-full: 1 clip(s), 1 windows
+    clip 1 BASELINE: FIND 90.1%, margin 89.0%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: FIND 93.8%, margin 93.3%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  native segment lengths: [17]
+  native-segmented: 1 clip(s), 1 windows
+    clip 1 BASELINE: FIND 90.1%, margin 89.0%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: FIND 93.8%, margin 93.3%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  slow: 640x480, 30.00 source FPS, 20.00 replay target, 42/63 sampled, 11 active
+  slow-full: 1 clip(s), 1 windows
+    clip 1 BASELINE: FIND 88.4%, margin 87.0%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: FIND 90.0%, margin 88.9%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  slow segment lengths: [11]
+  slow-segmented: 1 clip(s), 1 windows
+    clip 1 BASELINE: FIND 88.4%, margin 87.0%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: FIND 90.0%, margin 88.9%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+
+FIND | 8618961603650133
+  stored: 1 clip(s), 1 windows
+    clip 1 BASELINE: FIND 92.3%, margin 90.6%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: FIND 93.6%, margin 92.8%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  native: 640x480, 29.97 source FPS, 29.97 replay target, 44/44 sampled, 21 active
+  native-full: 1 clip(s), 1 windows
+    clip 1 BASELINE: FIND 92.3%, margin 90.6%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: FIND 93.6%, margin 92.8%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  native segment lengths: [22]
+  native-segmented: 1 clip(s), 1 windows
+    clip 1 BASELINE: FIND 92.3%, margin 90.6%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: FIND 93.6%, margin 92.8%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  slow: 640x480, 29.97 source FPS, 20.00 replay target, 29/44 sampled, 13 active
+  slow-full: 1 clip(s), 1 windows
+    clip 1 BASELINE: FIND 91.7%, margin 90.5%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: FIND 93.2%, margin 92.1%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  slow segment lengths: [13]
+  slow-segmented: 1 clip(s), 1 windows
+    clip 1 BASELINE: FIND 91.7%, margin 90.5%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: FIND 93.2%, margin 92.1%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+
+LOOK FOR | 5976456751378647
+  stored: 1 clip(s), 1 windows
+    clip 1 BASELINE: LOOK FOR 93.5%, margin 93.1%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: LOOK FOR 94.0%, margin 93.6%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  native: 960x540, 31.05 source FPS, 31.05 replay target, 43/43 sampled, 18 active
+  native-full: 1 clip(s), 1 windows
+    clip 1 BASELINE: LOOK FOR 93.5%, margin 93.1%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: LOOK FOR 94.0%, margin 93.6%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  native segment lengths: [18]
+  native-segmented: 1 clip(s), 1 windows
+    clip 1 BASELINE: LOOK FOR 93.5%, margin 93.1%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: LOOK FOR 94.0%, margin 93.6%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  slow: 960x540, 31.05 source FPS, 20.00 replay target, 28/43 sampled, 11 active
+  slow-full: 1 clip(s), 1 windows
+    clip 1 BASELINE: LOOK FOR 91.6%, margin 91.1%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: LOOK FOR 91.7%, margin 90.7%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  slow segment lengths: [11]
+  slow-segmented: 1 clip(s), 1 windows
+    clip 1 BASELINE: LOOK FOR 91.6%, margin 91.1%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: LOOK FOR 91.7%, margin 90.7%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+
+LOOK FOR | 6360931915957355
+  stored: 1 clip(s), 3 windows
+    clip 1 BASELINE: LOOK FOR 67.7%, margin 65.2%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: LOOK FOR 83.1%, margin 82.1%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  native: 960x540, 30.53 source FPS, 30.53 replay target, 86/86 sampled, 59 active
+  native-full: 1 clip(s), 3 windows
+    clip 1 BASELINE: LOOK FOR 67.7%, margin 65.2%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: LOOK FOR 83.1%, margin 82.1%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  native segment lengths: [61]
+  native-segmented: 1 clip(s), 3 windows
+    clip 1 BASELINE: LOOK FOR 67.7%, margin 65.2%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: LOOK FOR 83.1%, margin 82.1%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  slow: 960x540, 30.53 source FPS, 20.00 replay target, 56/86 sampled, 17 active
+  slow-full: 1 clip(s), 1 windows
+    clip 1 BASELINE: LOOK FOR 93.6%, margin 93.2%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: LOOK FOR 94.6%, margin 94.2%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  slow segment lengths: [19]
+  slow-segmented: 1 clip(s), 1 windows
+    clip 1 BASELINE: LOOK FOR 93.6%, margin 93.2%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: LOOK FOR 94.6%, margin 94.2%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+
+LOOK FOR | 7928619113911057
+  stored: 1 clip(s), 1 windows
+    clip 1 BASELINE: LOOK FOR 92.3%, margin 91.6%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: LOOK FOR 89.9%, margin 89.0%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  native: 640x480, 30.00 source FPS, 30.00 replay target, 84/84 sampled, 26 active
+  native-full: 1 clip(s), 1 windows
+    clip 1 BASELINE: LOOK FOR 92.3%, margin 91.6%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: LOOK FOR 89.9%, margin 89.0%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  native segment lengths: [26]
+  native-segmented: 1 clip(s), 1 windows
+    clip 1 BASELINE: LOOK FOR 92.3%, margin 91.6%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: LOOK FOR 89.9%, margin 89.0%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  slow: 640x480, 30.00 source FPS, 20.00 replay target, 56/84 sampled, 16 active
+  slow-full: 1 clip(s), 1 windows
+    clip 1 BASELINE: LOOK FOR 92.6%, margin 91.9%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: LOOK FOR 89.5%, margin 88.4%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  slow segment lengths: [16]
+  slow-segmented: 1 clip(s), 1 windows
+    clip 1 BASELINE: LOOK FOR 92.6%, margin 91.9%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: LOOK FOR 89.5%, margin 88.4%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+
+LOOK FOR | 8337026523524713
+  stored: 1 clip(s), 1 windows
+    clip 1 BASELINE: LOOK FOR 91.4%, margin 90.9%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: LOOK FOR 91.6%, margin 91.2%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  native: 640x480, 29.99 source FPS, 29.99 replay target, 56/56 sampled, 25 active
+  native-full: 1 clip(s), 1 windows
+    clip 1 BASELINE: LOOK FOR 91.4%, margin 90.9%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: LOOK FOR 91.6%, margin 91.2%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  native segment lengths: [25]
+  native-segmented: 1 clip(s), 1 windows
+    clip 1 BASELINE: LOOK FOR 91.4%, margin 90.9%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: LOOK FOR 91.6%, margin 91.2%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  slow: 640x480, 29.99 source FPS, 20.00 replay target, 37/56 sampled, 16 active
+  slow-full: 1 clip(s), 1 windows
+    clip 1 BASELINE: LOOK FOR 92.8%, margin 92.4%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: LOOK FOR 92.8%, margin 92.3%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  slow segment lengths: [16]
+  slow-segmented: 1 clip(s), 1 windows
+    clip 1 BASELINE: LOOK FOR 92.8%, margin 92.4%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: LOOK FOR 92.8%, margin 92.3%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+
+LOOK FOR | 8601931343348814
+  stored: 1 clip(s), 1 windows
+    clip 1 BASELINE: LOOK FOR 93.0%, margin 92.6%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: LOOK FOR 92.8%, margin 92.3%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  native: 640x480, 29.97 source FPS, 29.97 replay target, 44/44 sampled, 23 active
+  native-full: 1 clip(s), 1 windows
+    clip 1 BASELINE: LOOK FOR 93.0%, margin 92.6%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: LOOK FOR 92.8%, margin 92.3%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  native segment lengths: [23]
+  native-segmented: 1 clip(s), 1 windows
+    clip 1 BASELINE: LOOK FOR 93.0%, margin 92.6%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: LOOK FOR 92.8%, margin 92.3%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  slow: 640x480, 29.97 source FPS, 20.00 replay target, 29/44 sampled, 15 active
+  slow-full: 1 clip(s), 1 windows
+    clip 1 BASELINE: LOOK FOR 93.1%, margin 92.7%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: LOOK FOR 94.4%, margin 94.0%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+  slow segment lengths: [15]
+  slow-segmented: 1 clip(s), 1 windows
+    clip 1 BASELINE: LOOK FOR 93.1%, margin 92.7%, ACCEPTED (correct top-1)
+    clip 1 ROBUST: LOOK FOR 94.4%, margin 94.0%, ACCEPTED (correct top-1)
+    BASELINE outcome: correct-only
+    ROBUST outcome: correct-only
+
+SUMMARY: correct-only / wrong-output / no-accepted-output VIDEOS
+
+FIND
+stored              BASELINE 4/0/0 | ROBUST 4/0/0
+native-full         BASELINE 4/0/0 | ROBUST 4/0/0
+native-segmented    BASELINE 4/0/0 | ROBUST 4/0/0
+slow-full           BASELINE 4/0/0 | ROBUST 4/0/0
+slow-segmented      BASELINE 4/0/0 | ROBUST 4/0/0
+
+LOOK FOR
+stored              BASELINE 5/0/0 | ROBUST 5/0/0
+native-full         BASELINE 5/0/0 | ROBUST 5/0/0
+native-segmented    BASELINE 5/0/0 | ROBUST 5/0/0
+slow-full           BASELINE 5/0/0 | ROBUST 5/0/0
+slow-segmented      BASELINE 5/0/0 | ROBUST 5/0/0
+
+These results diagnose pipeline differences on already-used test videos, not new generalization accuracy.

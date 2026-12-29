@@ -268,11 +268,11 @@ def run_interactive(args: argparse.Namespace) -> int:
     )
     try:
         # Request the dashboard's capture size. Export the actual measured size.
-        resolution = (1280, 720)
+        resolution = (640, 480)
         with CameraWorker(
-            args.front_camera, camera_id="front", resolution=resolution
+            args.front_camera, camera_id="front", resolution=resolution, target_fps=30.0
         ) as front_camera, CameraWorker(
-            args.side_camera, camera_id="side", resolution=resolution
+            args.side_camera, camera_id="side", resolution=resolution, target_fps=30.0
         ) as side_camera:
             while True:
                 pair = None

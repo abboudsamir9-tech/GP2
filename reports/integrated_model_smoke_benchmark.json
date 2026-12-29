@@ -1,0 +1,26 @@
+{
+  "environment": {
+    "python": "3.11.18",
+    "os": "Linux",
+    "torch": "2.3.0+cpu",
+    "mediapipe": "0.10.15",
+    "numpy": "1.26.4"
+  },
+  "input": "synthetic float32 (1,45,138), CPU single thread; model prediction, not camera-to-text",
+  "warmup": 50,
+  "iterations": 200,
+  "models": {
+    "robust_fp32": {
+      "mean_ms": 10.80502788500553,
+      "p95_ms": 13.718111699972722
+    },
+    "robust_int8": {
+      "mean_ms": 6.205835804992148,
+      "p95_ms": 8.171017650124668
+    },
+    "baseline_int8": {
+      "mean_ms": 6.570411579982647,
+      "p95_ms": 9.158463350092914
+    }
+  }
+}

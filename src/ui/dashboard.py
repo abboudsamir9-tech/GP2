@@ -58,8 +58,8 @@ from .video_widget import VideoWidget
 LOGGER = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CAMERA_INDICES = (0, 1, 2)
-CAMERA_RESOLUTION = (1280, 720)
-CAMERA_FPS = 60.0
+CAMERA_RESOLUTION = (640, 480)
+CAMERA_FPS = 30.0
 CAMERA_TIMEOUT_S = 5.0
 SYNC_STALE_MS = 500
 PAIR_FALLBACK_S = 3.0

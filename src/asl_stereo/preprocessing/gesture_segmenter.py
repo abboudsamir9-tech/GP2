@@ -20,8 +20,9 @@ from asl_stereo.contracts import JOINT_COUNT
 from .windows import active_frame_mask
 
 # Fewer active frames than this is a flicker or a hand passing by, not a sign.
-# Same value as ``recover_tracked_segment_windows(minimum_frames=8)``.
-MIN_GESTURE_FRAMES = 8
+# Live recordings around 20 FPS can contain valid six- or seven-frame signs.
+# Keep offline recovery rules unchanged to preserve the trained dataset.
+MIN_GESTURE_FRAMES = 6
 # Hands gone for this many frames in a row means the sign is finished.  It is
 # longer than the 4-frame gap that preprocessing can fill, so a brief tracking
 # dropout in the middle of a sign does not cut the sign in two.

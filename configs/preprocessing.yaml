@@ -16,6 +16,6 @@ window_size: 45
 stride: 8
 
 # src/asl_stereo/preprocessing/gesture_segmenter.py: live sign capture
-min_gesture_frames: 8
+min_gesture_frames: 6
 end_patience_frames: 8
 max_gesture_frames: 90

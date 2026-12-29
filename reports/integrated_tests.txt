@@ -1,0 +1,17 @@
+........................................................................ [ 13%]
+........................................................................ [ 27%]
+.....................s.................................................. [ 40%]
+........................................................................ [ 54%]
+........................................................................ [ 67%]
+........................................................................ [ 81%]
+........................................................................ [ 94%]
+............................                                             [100%]
+=============================== warnings summary ===============================
+tests/unit/test_model_publication_safety.py::test_partitioned_training_failure_preserves_previous_model_and_map
+  /workspace/scratch/a46593cac6f5/merge_work/testenv311/lib/python3.11/site-packages/torch/optim/lr_scheduler.py:156: UserWarning: The epoch parameter in `scheduler.step()` was not necessary and is being deprecated where possible. Please use `scheduler.step()` to step the scheduler. During the deprecation, if epoch is different from None, the closed form is used instead of the new chainable form, where available. Please open an issue if you are unable to replicate your use case: https://github.com/pytorch/pytorch/issues/new/choose.
+    warnings.warn(EPOCH_DEPRECATION_WARNING, UserWarning)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+SKIPPED [1] tests/unit/test_checkpoint_atomic.py:70: Windows file sharing retry
+531 passed, 1 skipped, 1 warning in 52.25s

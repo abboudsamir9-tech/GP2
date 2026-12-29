@@ -1,0 +1,48 @@
+Paired deployed INT8 vs robust INT8 live test
+Same captured clip and feature windows for both models.
+Camera requested: 640x480 @ 30 FPS; actual rate and shape reported per clip.
+GUI acceptance: confidence >= 40%, margin >= 15%.
+No images, videos or landmark arrays are written to disk.
+BASELINE: C:\Users\nader\Downloads\GP2-dashboard-integration\GP2-dashboard-integration\weights\optimized_model.pt; SHA256 9a81993c536f5811655f3d0d751450f864fe4be7e372d335d779fc9df6fb4c1c
+ROBUST: C:\Users\nader\Downloads\GP2-dashboard-integration\GP2-dashboard-integration\artifacts\expanded_31_robust\optimized_model.pt; SHA256 2a324fa7336f15bbc7cc5978ab9d98505b52c419894dec8efe85b714b364cca5
+
+NO: 5/5 clips captured
+  1. 20 frames, 19.9 FPS, 640x480, 1 window(s) | BASELINE: NO 90.6%, margin 88.7%, ACCEPTED (correct top-1) | ROBUST: NO 93.1%, margin 92.3%, ACCEPTED (correct top-1)
+  2. 20 frames, 19.9 FPS, 640x480, 1 window(s) | BASELINE: NO 88.0%, margin 84.8%, ACCEPTED (correct top-1) | ROBUST: NO 93.8%, margin 93.1%, ACCEPTED (correct top-1)
+  3. 21 frames, 20.0 FPS, 640x480, 1 window(s) | BASELINE: NO 76.6%, margin 72.7%, ACCEPTED (correct top-1) | ROBUST: NO 86.0%, margin 84.9%, ACCEPTED (correct top-1)
+  4. 18 frames, 20.1 FPS, 640x480, 1 window(s) | BASELINE: NO 49.3%, margin 40.5%, ACCEPTED (correct top-1) | ROBUST: NO 88.5%, margin 87.7%, ACCEPTED (correct top-1)
+  5. 18 frames, 19.8 FPS, 640x480, 1 window(s) | BASELINE: NO 60.8%, margin 44.9%, ACCEPTED (correct top-1) | ROBUST: NO 93.1%, margin 92.4%, ACCEPTED (correct top-1)
+NO BASELINE: 5/5 usable top-1 correct; 5/5 requested attempts correct AND accepted; 0 wrong accepted.
+NO ROBUST: 5/5 usable top-1 correct; 5/5 requested attempts correct AND accepted; 0 wrong accepted.
+
+BYE: 5/5 clips captured
+  1. 35 frames, 29.8 FPS, 640x480, 1 window(s) | BASELINE: LOOK FOR 26.6%, margin 16.9%, REJECTED (wrong top-1) | ROBUST: BYE 47.2%, margin 35.1%, ACCEPTED (correct top-1)
+  2. 26 frames, 19.7 FPS, 640x480, 1 window(s) | BASELINE: BYE 21.0%, margin 9.1%, REJECTED (correct top-1) | ROBUST: BYE 44.6%, margin 26.1%, ACCEPTED (correct top-1)
+  3. 24 frames, 19.9 FPS, 640x480, 1 window(s) | BASELINE: BYE 18.7%, margin 0.5%, REJECTED (correct top-1) | ROBUST: BYE 64.9%, margin 56.6%, ACCEPTED (correct top-1)
+  4. 27 frames, 19.8 FPS, 640x480, 1 window(s) | BASELINE: BYE 19.0%, margin 4.8%, REJECTED (correct top-1) | ROBUST: BYE 58.7%, margin 46.0%, ACCEPTED (correct top-1)
+  5. 23 frames, 19.8 FPS, 640x480, 1 window(s) | BASELINE: BYE 34.1%, margin 20.1%, REJECTED (correct top-1) | ROBUST: BYE 65.0%, margin 59.8%, ACCEPTED (correct top-1)
+BYE BASELINE: 4/5 usable top-1 correct; 0/5 requested attempts correct AND accepted; 0 wrong accepted.
+BYE ROBUST: 5/5 usable top-1 correct; 5/5 requested attempts correct AND accepted; 0 wrong accepted.
+
+FIND: 5/5 clips captured
+  1. 13 frames, 29.6 FPS, 640x480, 1 window(s) | BASELINE: BYE 75.7%, margin 71.8%, ACCEPTED (wrong top-1) | ROBUST: BYE 85.8%, margin 83.5%, ACCEPTED (wrong top-1)
+  2. 35 frames, 19.6 FPS, 640x480, 1 window(s) | BASELINE: FIND 52.4%, margin 43.1%, ACCEPTED (correct top-1) | ROBUST: FIND 35.1%, margin 24.6%, REJECTED (correct top-1)
+  3. 38 frames, 19.7 FPS, 640x480, 1 window(s) | BASELINE: HELLO 23.1%, margin 2.8%, REJECTED (wrong top-1) | ROBUST: BYE 39.2%, margin 23.3%, REJECTED (wrong top-1)
+  4. 40 frames, 19.8 FPS, 640x480, 1 window(s) | BASELINE: FIND 49.6%, margin 40.2%, ACCEPTED (correct top-1) | ROBUST: FIND 57.6%, margin 46.4%, ACCEPTED (correct top-1)
+  5. 37 frames, 20.0 FPS, 640x480, 1 window(s) | BASELINE: FIND 67.1%, margin 64.0%, ACCEPTED (correct top-1) | ROBUST: FIND 49.8%, margin 39.4%, ACCEPTED (correct top-1)
+FIND BASELINE: 3/5 usable top-1 correct; 3/5 requested attempts correct AND accepted; 1 wrong accepted.
+FIND ROBUST: 3/5 usable top-1 correct; 2/5 requested attempts correct AND accepted; 1 wrong accepted.
+
+LOOK FOR: 5/5 clips captured
+  1. 20 frames, 19.9 FPS, 640x480, 1 window(s) | BASELINE: LOOK FOR 89.3%, margin 87.6%, ACCEPTED (correct top-1) | ROBUST: LOOK FOR 92.4%, margin 91.7%, ACCEPTED (correct top-1)
+  2. 21 frames, 20.0 FPS, 640x480, 1 window(s) | BASELINE: LOOK FOR 89.9%, margin 88.7%, ACCEPTED (correct top-1) | ROBUST: LOOK FOR 93.0%, margin 92.4%, ACCEPTED (correct top-1)
+  3. 19 frames, 19.5 FPS, 640x480, 1 window(s) | BASELINE: LOOK FOR 90.1%, margin 88.9%, ACCEPTED (correct top-1) | ROBUST: LOOK FOR 92.5%, margin 91.8%, ACCEPTED (correct top-1)
+  4. 21 frames, 20.0 FPS, 640x480, 1 window(s) | BASELINE: LOOK FOR 89.4%, margin 87.8%, ACCEPTED (correct top-1) | ROBUST: LOOK FOR 92.0%, margin 91.1%, ACCEPTED (correct top-1)
+  5. 19 frames, 19.9 FPS, 640x480, 1 window(s) | BASELINE: LOOK FOR 90.3%, margin 89.6%, ACCEPTED (correct top-1) | ROBUST: LOOK FOR 93.4%, margin 93.0%, ACCEPTED (correct top-1)
+LOOK FOR BASELINE: 5/5 usable top-1 correct; 5/5 requested attempts correct AND accepted; 0 wrong accepted.
+LOOK FOR ROBUST: 5/5 usable top-1 correct; 5/5 requested attempts correct AND accepted; 0 wrong accepted.
+
+Overall top-1 agreement: 18/20 usable clips
+BASELINE: 17/20 usable top-1 correct; 13/20 requested attempts correct AND accepted; 1 wrong accepted.
+ROBUST: 18/20 usable top-1 correct; 17/20 requested attempts correct AND accepted; 1 wrong accepted.
+Interpret only these trials, not general population accuracy. Model weights were not modified.
