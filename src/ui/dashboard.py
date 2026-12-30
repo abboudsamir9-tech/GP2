@@ -1095,7 +1095,7 @@ class PipelineWorker(QThread):
         )
         print(
             f"[GUI DEBUG] Sign ({len(clip)} frames, {len(windows)} window(s)): "
-            f"{decision.label} conf={decision.top1_confidence:.2f} "
+            f"conf={decision.top1_confidence:.2f} "
             f"margin={decision.margin:.2f} latency={latency_ms:.1f}ms "
             f"status={'ACCEPTED' if decision.accepted else decision.rejection_reason}",
             flush=True,
@@ -1403,7 +1403,7 @@ class MainWindow(QMainWindow):
 
         self.start_button.clicked.connect(self.start_pipeline)
         self.stop_button.clicked.connect(self.stop_pipeline)
-        self.clear_button.clicked.connect(self.ticker.clear)
+        self.clear_button.clicked.connect(self._clear_translation)
         self.settings_button.clicked.connect(self.open_settings)
 
     def _set_presentation(self, enabled: bool) -> None:
@@ -1626,11 +1626,6 @@ class MainWindow(QMainWindow):
             return
         if self.sender() is not None and self.worker._stop_event.is_set():
             return
-        print(
-            f"[GUI DEBUG] Received gloss signal: '{gloss}' "
-            f"(conf: {confidence:.2f})",
-            flush=True,
-        )
         self._last_confidence = confidence
         self._set_confidence(round(confidence * 100))
         self.prediction_detail.setText(
@@ -1639,9 +1634,16 @@ class MainWindow(QMainWindow):
         appended = self.ticker.add_gloss(gloss)
         print(
             f"[GUI DEBUG] Translation ticker "
-            f"{'updated' if appended else 'debounced'}: {self.ticker.text!r}",
+            f"{'updated' if appended else 'debounced'}",
             flush=True,
         )
+
+    @pyqtSlot()
+    def _clear_translation(self) -> None:
+        self.ticker.clear()
+        # The last prediction is also translation text. Retain error/status notices.
+        if self.prediction_detail.text().startswith("Last detected: "):
+            self.prediction_detail.setText("Make one sign, then lower your hands.")
 
     def _reset_session(self, status: str) -> None:
         self._sync_timer.stop()

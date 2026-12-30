@@ -7,12 +7,13 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 
 import numpy as np
 import torch
 
-import compare_live_to_dataset as diagnostic
+from scripts import compare_live_to_dataset as diagnostic
+from asl_stereo.artifact_io import staged_outputs, validate_output_paths
 from asl_stereo.models import InferenceEngine, SignSequenceClassifier
 from asl_stereo.models.checkpoint import load_class_map
 from asl_stereo.models.feature_alignment import align_feature_window
@@ -46,9 +47,11 @@ def main():
     parser.add_argument("--confidence", type=float, default=0.40)
     parser.add_argument("--report", type=Path, default=ROOT / "paired_model_comparison.txt")
     args = parser.parse_args()
-    if args.repeats < 1 or not 0.35 <= args.confidence <= 1:
-        parser.error("Use at least one repetition and confidence between 0.35 and 1.")
+    if not 1 <= args.repeats <= diagnostic.MAX_DIAGNOSTIC_REPEATS or not 0.35 <= args.confidence <= 1:
+        parser.error("Use 1–100 repetitions and confidence between 0.35 and 1.")
 
+    validate_output_paths(args.report, inputs=(ROOT / "configs/class_map.json",
+                          ROOT / "weights/best_model.pth", ROOT / "weights/optimized_model.pt"))
     diagnostic.CAMERA_RESOLUTION = (640, 480)
     diagnostic.CAMERA_FPS = 30.0
     torch.set_num_threads(1)
@@ -117,8 +120,8 @@ def main():
                      f"{accepted_correct}/{len(signs)*args.repeats} requested attempts correct AND accepted; "
                      f"{accepted_wrong} wrong accepted.")
     lines.append("Interpret only these trials, not general population accuracy.")
-    args.report.parent.mkdir(parents=True, exist_ok=True)
-    args.report.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with staged_outputs(args.report) as (stage,):
+        stage.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"\nSaved: {args.report}", flush=True)
 
 

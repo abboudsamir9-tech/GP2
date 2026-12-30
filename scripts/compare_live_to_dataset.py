@@ -18,6 +18,7 @@ and written to ``live_vs_dataset_<SIGN>.txt``.
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 import time
 from dataclasses import dataclass
@@ -33,7 +34,7 @@ if str(SOURCE_ROOT) not in sys.path:
 
 import torch
 
-from asl_stereo.artifact_io import reading, staged_outputs
+from asl_stereo.artifact_io import reading, staged_outputs, validate_output_paths
 from asl_stereo.artifact_validation import compact_labels, compact_map
 from asl_stereo.contracts.frames import frame_is_fresh
 from asl_stereo.models.feature_alignment import align_feature_window
@@ -53,6 +54,7 @@ except ImportError as error:
 
 CAMERA_RESOLUTION = (640, 480)  # same as the application
 CAMERA_FPS = 30.0
+MAX_DIAGNOSTIC_REPEATS = 100
 DATASET_CANDIDATES = (
     "artifacts/expanded_31_v2/dataset.h5",
     "artifacts/expanded_31/dataset.h5",
@@ -215,6 +217,10 @@ def capture_clips(
     timeout_s: float = 180.0,
 ) -> list[CapturedClip]:
     """Record ``count`` signs through the application's own capture path."""
+    if not 1 <= count <= MAX_DIAGNOSTIC_REPEATS:
+        raise ValueError(f"repeats must be between 1 and {MAX_DIAGNOSTIC_REPEATS}")
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise ValueError("timeout must be finite and positive")
     if camera_factory is None:
         from asl_stereo.capture import CameraWorker as camera_factory
     if extractor_factory is None:
@@ -223,10 +229,10 @@ def capture_clips(
     camera = camera_factory(
         camera_index, camera_id="front", resolution=CAMERA_RESOLUTION, target_fps=CAMERA_FPS
     )
-    camera.start(timeout=5.0)
     clips: list[CapturedClip] = []
-    deadline = time.monotonic() + timeout_s
     try:
+        camera.start(timeout=5.0)
+        deadline = time.monotonic() + timeout_s
         with extractor_factory() as extractor:
             segmenter = GestureSegmenter()
             stamps: list[int] = []
@@ -396,13 +402,15 @@ def main(argv: list[str] | None = None, *, camera_factory=None, extractor_factor
     parser.add_argument("--camera", type=int, default=0)
     parser.add_argument("--report", type=Path, default=None)
     args = parser.parse_args(argv)
-    if args.repeats < 1:
-        parser.error("--repeats must be at least 1")
+    if not 1 <= args.repeats <= MAX_DIAGNOSTIC_REPEATS:
+        parser.error(f"--repeats must be between 1 and {MAX_DIAGNOSTIC_REPEATS}")
 
     dataset_path = find_dataset(args.dataset)
     features, labels, class_map = load_dataset(dataset_path)
     sign_id, other_id = class_id(class_map, args.sign), class_id(class_map, args.other)
     sign, other = class_map[sign_id], class_map[other_id]
+    report_path = args.report or PROJECT_ROOT / f"live_vs_dataset_{sign.replace(' ', '_')}.txt"
+    validate_output_paths(report_path, inputs=(dataset_path, *(PROJECT_ROOT / p for p in MODEL_CANDIDATES)))
     for name, index in ((sign, sign_id), (other, other_id)):
         if not (labels == index).any():
             raise ValueError(f"the dataset has no windows of {name}")
@@ -449,7 +457,6 @@ def main(argv: list[str] | None = None, *, camera_factory=None, extractor_factor
         window_counts=(int((labels == sign_id).sum()), int((labels == other_id).sum())),
     )
     print("\n" + report, flush=True)
-    report_path = args.report or PROJECT_ROOT / f"live_vs_dataset_{sign.replace(' ', '_')}.txt"
     with staged_outputs(report_path) as (stage,):
         stage.write_text(report + "\n", encoding="utf-8")
     print(f"\nSaved: {report_path}", flush=True)

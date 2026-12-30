@@ -35,6 +35,7 @@ class TranslationTicker(QWidget):
         self.text_display = QTextEdit(self)
         self.text_display.setObjectName("translationText")
         self.text_display.setReadOnly(True)
+        self.text_display.setUndoRedoEnabled(False)
         self.text_display.setAcceptRichText(False)
         self.text_display.setFont(QFont("Segoe UI", 32, QFont.DemiBold))
         self.text_display.setAccessibleName("Translation")

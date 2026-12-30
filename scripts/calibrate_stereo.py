@@ -25,6 +25,7 @@ if str(SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(SOURCE_ROOT))
 
 from asl_stereo.capture import CameraWorker, Synchronizer
+from asl_stereo.artifact_io import staged_outputs, validate_output_paths
 from asl_stereo.contracts.frames import frame_is_fresh
 from asl_stereo.stereo import StereoCalibration
 
@@ -191,6 +192,24 @@ def solve_stereo_calibration(samples: CalibrationSamples) -> CalibrationResult:
     )
 
 
+def calibration_output_paths(json_path, npz_path):
+    """Keep custom physical JSON exports in portable, ignored project locations."""
+    json_output, npz_output = validate_output_paths(json_path, npz_path)
+    if json_output.suffix.casefold() != ".json" or npz_output.suffix.casefold() != ".npz":
+        raise ValueError("Calibration outputs must use .json and .npz extensions")
+    if json_output.is_relative_to(PROJECT_ROOT.resolve()):
+        relative = json_output.relative_to(PROJECT_ROOT.resolve())
+        private_dir = relative.parts[0] in {"calibration", "diagnostics"}
+        private_config = (len(relative.parts) == 2 and relative.parts[0] == "configs"
+                          and relative.name.startswith("calibration") and relative.suffix == ".json")
+        if not (private_dir or private_config):
+            raise ValueError("Save private calibration JSON in calibration/, diagnostics/, "
+                             "configs/calibration*.json, or outside the repository")
+    if npz_output.is_relative_to(PROJECT_ROOT.resolve()) and npz_output.suffix != ".npz":
+        raise ValueError("Project-local calibration archives must use lowercase .npz")
+    return json_output, npz_output
+
+
 def export_calibration(
     result: CalibrationResult,
     json_path: str | Path,
@@ -200,10 +219,7 @@ def export_calibration(
     square_size_mm: float,
     camera_pair: tuple[int, int],
 ) -> None:
-    json_output = Path(json_path)
-    npz_output = Path(npz_path)
-    json_output.parent.mkdir(parents=True, exist_ok=True)
-    npz_output.parent.mkdir(parents=True, exist_ok=True)
+    json_output, npz_output = calibration_output_paths(json_path, npz_path)
     payload: dict[str, Any] = {
         "schema_version": 1,
         "created_unix_ns": time.time_ns(),
@@ -228,23 +244,26 @@ def export_calibration(
         "P_side": result.P_side.tolist(),
     }
     StereoCalibration.from_export(payload)
-    json_output.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    np.savez_compressed(
-        npz_output,
-        P_front=result.P_front,
-        P_side=result.P_side,
-        K_front=result.K_front,
-        distortion_front=result.distortion_front,
-        K_side=result.K_side,
-        distortion_side=result.distortion_side,
-        R=result.R,
-        t=result.t,
-        E=result.E,
-        F=result.F,
-    )
+    with staged_outputs(json_output, npz_output) as (json_stage, npz_stage):
+        json_stage.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        with npz_stage.open("wb") as stream:
+            np.savez_compressed(
+                stream,
+                P_front=result.P_front,
+                P_side=result.P_side,
+                K_front=result.K_front,
+                distortion_front=result.distortion_front,
+                K_side=result.K_side,
+                distortion_side=result.distortion_side,
+                R=result.R,
+                t=result.t,
+                E=result.E,
+                F=result.F,
+            )
 
 
 def run_interactive(args: argparse.Namespace) -> int:
+    calibration_output_paths(args.json_output, args.npz_output)
     board_size = (args.grid_columns, args.grid_rows)
     samples = CalibrationSamples(board_size, args.square_size_mm)
     synchronizer = Synchronizer(

@@ -15,9 +15,9 @@ import torch
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SOURCE_ROOT = PROJECT_ROOT / "src"
 if str(SOURCE_ROOT) not in sys.path:
-    sys.path.insert(0, str(SOURCE_ROOT))
+    sys.path[:0] = [str(PROJECT_ROOT), str(SOURCE_ROOT)]
 
-from asl_stereo.artifact_io import reading, staged_outputs
+from asl_stereo.artifact_io import reading, staged_outputs, validate_output_paths
 from asl_stereo.evaluation import (  # noqa: E402
     TrackingMetrics,
     joint_recovery_rate,
@@ -30,7 +30,10 @@ from asl_stereo.models import (  # noqa: E402
     SignSequenceClassifier,
     load_class_map,
 )
-from asl_stereo.preprocessing import PreprocessingPipeline  # noqa: E402
+from asl_stereo.preprocessing import PreprocessingPipeline, clip_feature_windows
+from asl_stereo.models.feature_alignment import align_feature_window
+from asl_stereo.models.inference import InvalidModelOutput
+from scripts.replay_heldout_signs import segmented_clips  # noqa: E402
 from asl_stereo.stereo import (  # noqa: E402
     JointStatus,
     StereoCalibration,
@@ -87,6 +90,10 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=PROJECT_ROOT / "reports" / "occlusion_benchmark.json",
     )
+    parser.add_argument("--confidence", type=float, default=0.40,
+                        help="Completed-gesture confidence threshold (dashboard default 0.40).")
+    parser.add_argument("--trajectory-figure", action="store_true",
+                        help="Explicitly export a potentially sensitive joint trajectory plot.")
     parser.add_argument(
         "--figures-dir", type=Path, default=PROJECT_ROOT / "reports"
     )
@@ -123,7 +130,7 @@ def classification_metrics(
     engine: InferenceEngine,
     ground_truth_gloss: str,
 ) -> ClassificationMetrics:
-    """Evaluate every stride-aligned candidate window, including invalid gaps."""
+    """Legacy full-sequence window metrics using the 0.65 confidence floor."""
     raw = _validate_sequence("sequence", sequence)
     if not ground_truth_gloss:
         raise ValueError("ground_truth_gloss must be non-empty")
@@ -162,6 +169,43 @@ def classification_metrics(
     )
 
 
+def completed_gesture_metrics(sequence, engine, ground_truth_gloss, threshold=0.40):
+    """Offline replay of the dashboard's segmentation, clip windows and mean vote."""
+    if not 0.35 <= threshold <= 1.0:
+        raise ValueError("confidence must be between 0.35 and 1")
+    clips = segmented_clips(_validate_sequence("sequence", sequence))
+    result = {
+        "completed_clips": len(clips), "evaluated_gestures": 0, "windows": 0,
+        "top1_correct": None, "accepted": False, "accepted_correct": False,
+        "reason": "expected exactly one completed isolated sign",
+    }
+    if len(clips) != 1:
+        return result
+    windows = clip_feature_windows(clips[0])
+    result["windows"] = len(windows)
+    if not len(windows):
+        result["reason"] = "no usable windows"
+        return result
+    tensor = torch.from_numpy(windows)
+    if getattr(engine, "feature_alignment_enabled", False):
+        tensor = align_feature_window(tensor)
+    try:
+        predictions = [engine.predict(window.unsqueeze(0)) for window in tensor]
+        decision = ConfidenceFilter(threshold, InferenceEngine.MIN_MARGIN).apply(
+            np.mean([prediction.probabilities for prediction in predictions], axis=0),
+            tuple(engine.class_map[i] for i in range(len(engine.class_map))),
+        )
+    except (InvalidModelOutput, ValueError):
+        result["reason"] = "invalid model output"
+        return result
+    correct = decision.label == ground_truth_gloss
+    result.update(evaluated_gestures=1, top1_correct=correct, accepted=decision.accepted,
+                  accepted_correct=correct and decision.accepted,
+                  confidence=decision.top1_confidence, margin=decision.margin,
+                  reason=decision.rejection_reason)
+    return result
+
+
 def extract_video_tracks(
     front_path: Path,
     side_path: Path,
@@ -171,23 +215,32 @@ def extract_video_tracks(
     import cv2
 
     front_capture = cv2.VideoCapture(str(front_path))
-    side_capture = cv2.VideoCapture(str(side_path))
-    if not front_capture.isOpened() or not side_capture.isOpened():
-        front_capture.release()
-        side_capture.release()
-        raise RuntimeError("unable to open both test videos")
+    side_capture = None
 
     baseline_frames: list[np.ndarray] = []
     fused_frames: list[np.ndarray] = []
     status_frames: list[list[str]] = []
     try:
+        side_capture = cv2.VideoCapture(str(side_path))
+        if not front_capture.isOpened() or not side_capture.isOpened():
+            raise RuntimeError("unable to open both test videos")
+        previous_times = None
         with PoseHandsExtractor() as baseline_extractor, PoseHandsExtractor() as front_extractor, PoseHandsExtractor() as side_extractor:
             frame_index = 0
             while True:
                 front_ok, front_frame = front_capture.read()
                 side_ok, side_frame = side_capture.read()
-                if not front_ok or not side_ok:
+                if front_ok != side_ok:
+                    raise ValueError("Test videos have unequal decoded lengths")
+                if not front_ok:
                     break
+                times = (front_capture.get(cv2.CAP_PROP_POS_MSEC), side_capture.get(cv2.CAP_PROP_POS_MSEC))
+                if (not np.isfinite(times).all() or min(times) < 0
+                        or abs(times[0] - times[1]) > 40.0
+                        or (previous_times is not None and any(
+                            current <= previous for current, previous in zip(times, previous_times, strict=True)))):
+                    raise ValueError("Video timestamps unavailable or outside 40 ms alignment tolerance")
+                previous_times = times
                 if matcher.calibration.available and any(
                     frame.shape[1::-1] != matcher.calibration.image_size
                     for frame in (front_frame, side_frame)
@@ -212,8 +265,11 @@ def extract_video_tracks(
                 status_frames.append([status.value for status in match.statuses])
                 frame_index += 1
     finally:
-        front_capture.release()
-        side_capture.release()
+        try:
+            front_capture.release()
+        finally:
+            if side_capture is not None:
+                side_capture.release()
     if not baseline_frames:
         raise ValueError("test videos contain no aligned frames")
     return (
@@ -241,8 +297,8 @@ def create_figures(
     baseline: np.ndarray,
     proposed: np.ndarray,
     recovery_rate: float,
-    output_dir: Path,
-) -> tuple[Path, Path]:
+    output_dir: Path, *, include_trajectory: bool = False,
+) -> tuple[Path, Path | None]:
     import matplotlib
 
     matplotlib.use("Agg")
@@ -265,8 +321,14 @@ def create_figures(
     axis.set_ylabel("Available frame-joint observations (%)")
     axis.set_title(f"Occlusion Tracking Availability (recovery {recovery_rate * 100:.1f}%)")
     figure.tight_layout()
-    figure.savefig(comparison_path, dpi=160)
-    plt.close(figure)
+    try:
+        with staged_outputs(comparison_path) as (stage,):
+            figure.savefig(stage, dpi=160, format="png")
+    finally:
+        plt.close(figure)
+
+    if not include_trajectory:
+        return comparison_path, None
 
     missing_by_joint = (~np.isfinite(baseline).all(axis=2)).sum(axis=0)
     joint_index = int(np.argmax(missing_by_joint))
@@ -285,8 +347,11 @@ def create_figures(
     axes[-1].set_xlabel("Frame")
     figure.suptitle(f"Joint {joint_index} trajectory through occlusion")
     figure.tight_layout()
-    figure.savefig(trajectory_path, dpi=160)
-    plt.close(figure)
+    try:
+        with staged_outputs(trajectory_path) as (stage,):
+            figure.savefig(stage, dpi=160, format="png")
+    finally:
+        plt.close(figure)
     return comparison_path, trajectory_path
 
 
@@ -302,9 +367,9 @@ def format_summary_table(
         ("Missing joints (%)", baseline.missing_joint_rate * 100, proposed.missing_joint_rate * 100),
         ("Mean trajectory jitter", baseline.mean_jitter, proposed.mean_jitter),
         ("Loss episodes (>=5)", baseline.tracking_loss_episodes, proposed.tracking_loss_episodes),
-        ("Top-1 accuracy (%)", baseline_classification.top1_accuracy * 100, proposed_classification.top1_accuracy * 100),
-        ("Mean confidence (%)", baseline_classification.mean_confidence * 100, proposed_classification.mean_confidence * 100),
-        ("False rejection (%)", baseline_classification.false_rejection_rate * 100, proposed_classification.false_rejection_rate * 100),
+        ("Legacy window top-1 (%)", baseline_classification.top1_accuracy * 100, proposed_classification.top1_accuracy * 100),
+        ("Legacy window confidence (%)", baseline_classification.mean_confidence * 100, proposed_classification.mean_confidence * 100),
+        ("Legacy window rejection (%)", baseline_classification.false_rejection_rate * 100, proposed_classification.false_rejection_rate * 100),
     ]
     header = ("Metric", "Single camera", "Stereo fusion")
     formatted = [(name, f"{left:.3f}", f"{right:.3f}") for name, left, right in rows]
@@ -367,6 +432,15 @@ def main() -> int:
     args = build_parser().parse_args()
     if args.front_video is not None and args.side_video is None:
         raise ValueError("--side-video is required with --front-video")
+    if not 0.35 <= args.confidence <= 1.0:
+        raise ValueError("confidence must be between 0.35 and 1")
+    outputs = [args.report, args.figures_dir / "joint_recovery_comparison.png"]
+    if args.trajectory_figure:
+        outputs.append(args.figures_dir / "trajectory_occlusion_plot.png")
+    validate_output_paths(*outputs, inputs=[path for path in (
+        args.calibration, args.model, args.class_map, args.sequence_npz,
+        args.front_video, args.side_video,
+    ) if path is not None])
     calibration = StereoCalibration.from_file(args.calibration)
     matcher = StereoMatcher(calibration, fallback_scope="frame")
     embedded_gloss = None
@@ -396,10 +470,17 @@ def main() -> int:
         raise ValueError("cannot classify a sequence mixing stereo and front-only coordinates")
     proposed_classification = classification_metrics(proposed, engine, gloss)
     comparison_figure, trajectory_figure = create_figures(
-        baseline, proposed, recovery, args.figures_dir
+        baseline, proposed, recovery, args.figures_dir, include_trajectory=args.trajectory_figure
     )
     report = {
-        "schema_version": 1,
+        "schema_version": 2,
+        "classification_scope": {
+            "legacy_windows": "full-sequence windows, confidence 0.65; not dashboard acceptance",
+            "completed_gesture": "offline isolated-sign replay with simulated EOF idle, no capture freshness or hand-candidate telemetry",
+            "confidence_threshold": args.confidence, "margin_threshold": InferenceEngine.MIN_MARGIN,
+            "pairing": ("caller-supplied aligned NPZ" if args.sequence_npz is not None else
+                        "equal decoded lengths, monotonic relative video timestamps within 40 ms; common start assumed"),
+        },
         "ground_truth_gloss": gloss,
         "frames": int(baseline.shape[0]),
         "calibration_available": calibration.available,
@@ -407,10 +488,12 @@ def main() -> int:
         "single_camera": {
             "tracking": asdict(baseline_tracking),
             "classification": asdict(baseline_classification),
+            "completed_gesture": completed_gesture_metrics(baseline, engine, gloss, args.confidence),
         },
         "stereo_fusion": {
             "tracking": asdict(proposed_tracking),
             "classification": asdict(proposed_classification),
+            "completed_gesture": completed_gesture_metrics(proposed, engine, gloss, args.confidence),
         },
         "improvement": {
             "jitter_reduction_percent": reduction_percent(
@@ -427,7 +510,7 @@ def main() -> int:
         },
         "artifacts": {
             "joint_recovery_comparison": str(comparison_figure),
-            "trajectory_occlusion_plot": str(trajectory_figure),
+            "trajectory_occlusion_plot": str(trajectory_figure) if trajectory_figure else None,
         },
     }
     args.report.parent.mkdir(parents=True, exist_ok=True)
@@ -442,6 +525,8 @@ def main() -> int:
             recovery,
         )
     )
+    for role in ("single_camera", "stereo_fusion"):
+        print(f"{role} completed-gesture replay: {report[role]['completed_gesture']}")
     print(f"Report: {args.report}")
     return 0
 

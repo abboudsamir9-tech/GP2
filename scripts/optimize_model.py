@@ -43,7 +43,7 @@ class BenchmarkStats:
     mean_ms: float
     median_ms: float
     p95_ms: float
-    peak_ram_mb: float
+    peak_python_alloc_mb: float
 
 
 class _TraceableQuantizedWrapper(nn.Module):
@@ -262,12 +262,16 @@ def benchmark_model(
             model(representative_input)
 
         timings_ms: list[float] = []
+        for _ in range(iterations):
+            started = time.perf_counter()
+            model(representative_input)
+            timings_ms.append((time.perf_counter() - started) * 1_000.0)
+
+        # Trace a separate pass so the latency measurement excludes tracing overhead.
         tracemalloc.start()
         try:
             for _ in range(iterations):
-                started = time.perf_counter()
                 model(representative_input)
-                timings_ms.append((time.perf_counter() - started) * 1_000.0)
             _, peak_bytes = tracemalloc.get_traced_memory()
         finally:
             tracemalloc.stop()
@@ -280,14 +284,14 @@ def benchmark_model(
         mean_ms=float(statistics.fmean(timings_ms)),
         median_ms=float(statistics.median(timings_ms)),
         p95_ms=float(np.percentile(np.asarray(timings_ms), 95)),
-        peak_ram_mb=peak_bytes / (1024.0 * 1024.0),
+        peak_python_alloc_mb=peak_bytes / (1024.0 * 1024.0),
     )
 
 
 def format_comparison_table(
     baseline: BenchmarkStats, optimized: BenchmarkStats
 ) -> str:
-    headers = ("Model", "Size MB", "Mean ms", "Median ms", "p95 ms", "Peak RAM MB")
+    headers = ("Model", "Size MB", "Mean ms", "Median ms", "p95 ms", "Peak traced Python MiB")
     rows = (
         ("FP32", *(_format_stat(value) for value in asdict(baseline).values())),
         ("INT8 TorchScript", *(_format_stat(value) for value in asdict(optimized).values())),
@@ -382,7 +386,8 @@ def _optimize(args, output, report_path):
         report = {
             "input_contract": {"shape": list(INPUT_SHAPE), "dtype": "float32", "device": "cpu"},
             "benchmark": {"warmup": args.warmup, "iterations": args.iterations,
-                          "cpu_num_threads": args.num_threads},
+                          "cpu_num_threads": args.num_threads,
+                          "allocation_metric": "tracemalloc peak during separate inference pass, excludes native/model memory"},
             "checkpoint_contract": checkpoint_metadata,
             "source_sha256": fp32_model.source_sha256,
             "export_sha256": file_digest(staged_model),

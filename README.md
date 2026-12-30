@@ -67,6 +67,16 @@ Dual-camera mode is switched on in *Settings* and needs a calibration file
 (`configs/calibration_params.json`, made with `scripts/calibrate_stereo.py`).
 Without it the application runs with one camera.
 
+Normal translation text stays in the session's ticker and last-detection display.
+Clear removes both text displays and resets ticker deduplication. Default
+operational logs report timing, confidence, rejection reasons and event status
+without printing predicted words or the transcript. Standalone diagnostic
+scripts intentionally display labeled test results. Store their generated
+reports in ignored `diagnostics/` or outside the repository, and avoid
+redirecting their output into shared logs. Explicit offline CSV landmark audits
+belong in ignored `data/processed/`. Historical evaluation reports are retained
+as experiment evidence.
+
 Live frames are processed in memory only. They are never saved and never
 sent anywhere.
 
