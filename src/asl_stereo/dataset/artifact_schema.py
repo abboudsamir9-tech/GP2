@@ -15,6 +15,8 @@ from asl_stereo.artifact_validation import label_ids, partition_mapping
 from asl_stereo.contracts import FEATURE_COUNT
 from asl_stereo.artifact_io import staged_outputs
 
+from .provenance import encode_manifest, validate_manifest
+
 PARTITIONS = ("train", "val", "test")
 
 # The project has two dataset layouts, each with its own producer and trainer.
@@ -35,6 +37,8 @@ def check_dataset_format(artifact: h5py.File, expected: str) -> None:
     is_compact = "features" in artifact and "labels" in artifact
     is_partitioned = any(partition in artifact for partition in PARTITIONS)
     found = "compact" if is_compact else "partitioned" if is_partitioned else None
+    if is_compact and is_partitioned:
+        raise ValueError("Ambiguous dataset layout")
     if found is not None and found != expected:
         raise ValueError(
             f"{artifact.filename} is a {found} dataset ({DATASET_FORMATS[found]}), "
@@ -88,7 +92,10 @@ def write_dataset_h5(
     signer_ids: Mapping[str, Sequence[Any]],
     window_size: int = 45,
     feature_dim: int = FEATURE_COUNT,
+    provenance: dict | None = None,
 ) -> Path:
+    if window_size != 45:
+        raise ValueError("partitioned datasets require window_size=45")
     if feature_dim != FEATURE_COUNT:
         raise ValueError("feature_dim must be 138")
     class_mapping = partition_mapping(class_mapping)
@@ -129,8 +136,14 @@ def write_dataset_h5(
         ),
     }
     arrays = {}
+    if provenance is not None:
+        attributes.update(schema_version=2, stride=8)
+        arrays["source_manifest"] = encode_manifest(provenance)
     with staged_outputs(output) as (staged,):
         with h5py.File(staged, "w") as artifact:
+            if provenance is not None:
+                artifact.create_dataset("source_manifest", data=arrays["source_manifest"],
+                                        dtype=h5py.string_dtype("utf-8"))
             for name, value in attributes.items():
                 artifact.attrs[name] = value
             for partition, (features, labels) in validated.items():
@@ -153,6 +166,7 @@ def write_dataset_h5(
                 )
                 arrays[f"{partition}/features"] = features
                 arrays[f"{partition}/labels"] = labels
+            validate_manifest(artifact, {i: gloss for gloss, i in class_mapping.items()})
         validate_written_dataset(staged, layout="partitioned", arrays=arrays, attributes=attributes)
     return output
 

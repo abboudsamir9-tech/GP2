@@ -13,7 +13,9 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 from asl_stereo.artifact_io import read_artifacts
-from asl_stereo.artifact_validation import compact_labels, check_report, read_json
+from asl_stereo.artifact_validation import compact_labels, check_report, file_digest, read_json
+from asl_stereo.dataset.grouped_windows import load_grouped_windows, replay_sources
+from asl_stereo.dataset.comparison_protocol import verify_membership
 from asl_stereo.models import InferenceEngine, SignSequenceClassifier
 from asl_stereo.models.checkpoint import load_class_map
 from asl_stereo.models.feature_alignment import align_feature_window
@@ -31,6 +33,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Experiment folder holding " + ", ".join(RUN_FILES)
         + " (for example artifacts/expanded_31).",
     )
+    parser.add_argument("--metadata", type=Path, default=ROOT / "data/data.csv")
     parser.add_argument("--videos-dir", type=Path, default=ROOT / "data" / "raw" / "videos")
     parser.add_argument(
         "--signs", nargs="+", default=["NO", "BYE", "HELLO", "PAY"],
@@ -76,11 +79,15 @@ def _diagnose(args, run):
         check_inputs(run, cmap, wanted)
         report = read_json(run / "evaluation_metrics.json")
         check_report(report, cmap, dataset=run / "dataset.h5", checkpoint=run / "best_model.pth")
-        heldout = set(map(str, report["split_summary"]["test"]["video_ids"]))
-        with h5py.File(run / "dataset.h5", "r") as dataset:
-            videos = set(dataset["video_ids"].asstr()[:])
-        if not heldout or not heldout <= videos:
-            raise ValueError("Evaluation membership differs from dataset")
+        if "metadata_sha256" in report and file_digest(args.metadata) != report["metadata_sha256"]:
+            raise ValueError("Metadata fingerprint mismatch")
+        if not (report.get("dataset_sha256") or report.get("audit", {}).get("dataset_sha256_before")):
+            raise ValueError("Missing experiment dataset fingerprint")
+        if not report.get("protocol", {}).get("selected_checkpoint_sha256"):
+            raise ValueError("Missing selected checkpoint fingerprint")
+        data = load_grouped_windows(run / "dataset.h5", metadata_csv=args.metadata, class_map=cmap)
+        split = verify_membership(report.get("split_summary"), data.video_ids, data.signer_ids)
+        paths = replay_sources(run / "dataset.h5", args.videos_dir, data, split["test"], cmap, wanted)
         engine = InferenceEngine(
             SignSequenceClassifier(len(cmap), align_features=True),
             cmap,
@@ -89,7 +96,8 @@ def _diagnose(args, run):
     except (OSError, RuntimeError, ValueError, KeyError) as error:
         print(f"Cannot start: {error}", file=sys.stderr)
         return 1
-    paths = {p.stem.partition("-")[0]: p for p in args.videos_dir.glob("*.mp4")}
+    if not engine.feature_alignment_enabled:
+        raise ValueError("Diagnostic requires an aligned model")
 
     def top(windows):
         if not len(windows):
@@ -108,20 +116,16 @@ def _diagnose(args, run):
         return ", ".join(f"{cmap[int(i)]} {scores[i]:.1%}" for i in np.argsort(scores)[-3:][::-1])
 
     with h5py.File(run / "dataset.h5", "r") as h:
-        ids = h["video_ids"].asstr()[:]
-        labels = h["labels"][:]
+        labels = data.labels
         groups = defaultdict(list)
-        for i, (vid, label) in enumerate(zip(ids, labels)):
-            if vid in heldout and cmap[int(label)] in wanted:
-                groups[vid].append(i)
+        for i in split["test"]:
+            if cmap[labels[i]] in wanted:
+                groups[data.video_ids[i]].append(i)
         for vid, ix in sorted(groups.items(), key=lambda kv: (int(labels[kv[1][0]]), kv[0])):
             word = cmap[int(labels[ix[0]])]
             print(f"\nActual: {word} | {vid}", flush=True)
             print("Stored FP32:", top(h["features"][ix]), flush=True)
-            path = paths.get(vid)
-            if path is None:
-                print("Missing original video")
-                continue
+            path = paths[vid]
             cap = cv2.VideoCapture(str(path))
             fps = cap.get(cv2.CAP_PROP_FPS)
             cap.release()

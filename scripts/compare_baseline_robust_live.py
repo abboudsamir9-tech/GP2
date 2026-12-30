@@ -8,12 +8,12 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 
 import numpy as np
 import torch
 
-import compare_live_to_dataset as diagnostic
+from scripts import compare_live_to_dataset as diagnostic
 from asl_stereo.models import InferenceEngine, SignSequenceClassifier
 from asl_stereo.models.checkpoint import load_class_map
 from asl_stereo.models.feature_alignment import align_feature_window

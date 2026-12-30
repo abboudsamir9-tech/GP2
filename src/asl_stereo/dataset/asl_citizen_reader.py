@@ -8,6 +8,7 @@ from pathlib import Path
 import pandas as pd
 
 from asl_stereo.artifact_io import reading
+from .grouped_windows import read_signer_metadata
 
 REQUIRED_COLUMNS = ("video_id", "gloss_label", "signer_id")
 
@@ -22,31 +23,19 @@ class ASLCitizenReader:
         if not self.raw_dir.is_dir():
             raise FileNotFoundError(f"raw video directory not found: {self.raw_dir}")
 
-        metadata = pd.read_csv(
-            self.metadata_csv,
-            dtype={column: "string" for column in REQUIRED_COLUMNS},
-        )
-        missing_columns = sorted(set(REQUIRED_COLUMNS) - set(metadata.columns))
-        if missing_columns:
-            raise ValueError(f"metadata CSV is missing columns: {missing_columns}")
-        metadata = metadata.loc[:, REQUIRED_COLUMNS].copy()
-        for column in REQUIRED_COLUMNS:
-            if metadata[column].isna().any():
-                raise ValueError(f"metadata column {column!r} contains missing values")
-            metadata[column] = metadata[column].str.strip()
-            if metadata[column].eq("").any():
-                raise ValueError(f"metadata column {column!r} contains empty values")
-        self.metadata_df = metadata
+        metadata = read_signer_metadata(self.metadata_csv, include_filename=True)
+        if metadata.gloss_label.eq("").any():
+            raise ValueError("metadata requires gloss labels for extraction")
+        self.metadata_df = metadata.loc[:, REQUIRED_COLUMNS].copy()
         self._paths = self._validate_video_paths(metadata)
 
     def _validate_video_paths(self, metadata: pd.DataFrame) -> dict[str, Path]:
         paths: dict[str, Path] = {}
         missing: list[Path] = []
-        for video_id in metadata["video_id"]:
-            video_id = str(video_id)
-            if Path(video_id).name != video_id:
-                raise ValueError(f"video_id must not contain path components: {video_id!r}")
-            filename = video_id if video_id.lower().endswith(".mp4") else f"{video_id}.mp4"
+        for video_id, name in zip(metadata.video_id, metadata.filename, strict=True):
+            if Path(name).name != name:
+                raise ValueError(f"video_id must not contain path components: {name!r}")
+            filename = name if name.lower().endswith(".mp4") else f"{name}.mp4"
             path = self.raw_dir / filename
             paths[video_id] = path
             if not path.is_file():

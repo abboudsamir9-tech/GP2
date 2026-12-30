@@ -19,6 +19,7 @@ from asl_stereo.artifact_validation import compact_labels, compact_map, label_id
 from asl_stereo.contracts import FEATURE_COUNT
 
 from .artifact_schema import check_dataset_format
+from .provenance import source_digest, validate_manifest
 
 LOGGER = logging.getLogger(__name__)
 _COLUMN_ALIASES = {
@@ -41,7 +42,7 @@ def _normalize_gloss(value: str) -> str:
 
 
 @reading("path")
-def read_signer_metadata(path: str | Path) -> pd.DataFrame:
+def read_signer_metadata(path: str | Path, *, include_filename: bool = False) -> pd.DataFrame:
     """Standardize CSV aliases to video_id, gloss_label and signer_id.
 
     String loading protects long numeric IDs and their leading zeros. Gloss is
@@ -53,6 +54,10 @@ def read_signer_metadata(path: str | Path) -> pd.DataFrame:
         re.sub(r"[^a-z0-9]+", "_", column.strip().lower()).strip("_"): column
         for column in source.columns
     }
+    for target, aliases in _COLUMN_ALIASES.items():
+        matches = [source[columns[a]].str.strip() for a in aliases if a in columns]
+        if any(not column.equals(matches[0]) for column in matches[1:]):
+            raise ValueError(f"ambiguous metadata aliases for {target}")
     normalized = pd.DataFrame(index=source.index)
     for target, aliases in _COLUMN_ALIASES.items():
         column = next((columns[alias] for alias in aliases if alias in columns), None)
@@ -62,16 +67,34 @@ def read_signer_metadata(path: str | Path) -> pd.DataFrame:
             normalized[target] = ""
         else:
             normalized[target] = source[column].str.strip()
-    normalized["video_id"] = normalized["video_id"].map(normalize_video_id)
+    names = normalized["video_id"].copy()
+    normalized["video_id"] = names.map(normalize_video_id)
     if normalized.empty or (normalized[["video_id", "signer_id"]] == "").any().any():
         raise ValueError("metadata CSV contains no records or an empty video_id/signer_id")
+    for name, signer, gloss in zip(names, normalized.signer_id, normalized.gloss_label, strict=True):
+        if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", signer)
+                or signer.lower() in {"nan", "none", "null", "unknown", "n/a"}):
+            raise ValueError(f"invalid signer ID {signer!r}")
+        if not gloss and any(alias in columns for alias in _COLUMN_ALIASES["gloss_label"]):
+            raise ValueError("empty gloss label")
+        if gloss and not _normalize_gloss(gloss):
+            raise ValueError("invalid gloss label")
+        if gloss and name.lower().endswith(".mp4") and "-" in name:
+            if _normalize_gloss(name[:-4].split("-", 1)[1]) != _normalize_gloss(gloss):
+                raise ValueError(f"metadata gloss mismatch for {name}")
     for video_id, rows in normalized.groupby("video_id", sort=False):
         if rows["signer_id"].nunique() != 1:
             raise ValueError(f"conflicting signer IDs for video {video_id}")
         glosses = {_normalize_gloss(gloss) for gloss in rows["gloss_label"] if gloss}
         if len(glosses) > 1:
             raise ValueError(f"conflicting gloss labels for video {video_id}")
-    return normalized.drop_duplicates("video_id").reset_index(drop=True)
+    if normalized.signer_id.str.casefold().nunique() != normalized.signer_id.nunique():
+        raise ValueError("inconsistent signer ID case")
+    if normalized.video_id.str.casefold().duplicated().any():
+        raise ValueError("duplicate video identity in metadata")
+    if include_filename:
+        normalized["filename"] = names
+    return normalized.reset_index(drop=True)
 
 
 def load_signer_metadata(path: str | Path | None) -> dict[str, str]:
@@ -102,7 +125,7 @@ class GroupedWindows:
 @reading("path", "metadata_csv")
 def load_grouped_windows(
     path: str | Path, *, metadata_csv: str | Path | None = None,
-    class_map: Mapping[int, str] | None = None,
+    class_map: Mapping[int, str] | None = None, require_manifest: bool = False,
 ) -> GroupedWindows:
     """Refuse legacy artifacts with no per-window provenance."""
     with h5py.File(path, "r") as artifact:
@@ -113,9 +136,16 @@ def load_grouped_windows(
             raise ValueError(
                 f"HDF5 artifact lacks {missing}; regenerate it with preprocess_dataset.py"
             )
-        features = np.asarray(artifact["features"], dtype=np.float32)
+        if artifact["features"].dtype != np.float32:
+            raise ValueError("features must be float32")
+        features = np.asarray(artifact["features"])
         class_map = compact_map(artifact, class_map)
         labels = compact_labels(artifact, class_map)
+        validate_manifest(artifact, class_map, metadata=metadata_csv, required=require_manifest)
+        for name in ("video_ids", "signer_ids"):
+            if name in artifact and (artifact[name].shape != labels.shape
+                                     or h5py.check_string_dtype(artifact[name].dtype) is None):
+                raise ValueError(f"{name} must be a string vector aligned with labels")
         video_ids = np.asarray([
             normalize_video_id(value) for value in _decode_ids(artifact["video_ids"][:])
         ], dtype=str)
@@ -155,17 +185,50 @@ def load_grouped_windows(
                     if _normalize_gloss(row["gloss_label"]) != _normalize_gloss(class_map[int(labels[index])]):
                         raise ValueError(f"metadata gloss mismatch for video {row['video_id']}")
         signer_ids = aligned["signer_id"].to_numpy(dtype=str)
+    for ids in (video_ids, signer_ids):
+        if len({v.casefold() for v in ids}) != len(set(ids)):
+            raise ValueError("inconsistent source or signer ID case")
+    if any(s and (s != s.strip() or s.casefold() in {"unknown", "nan", "none", "null"}) for s in signer_ids):
+        raise ValueError("invalid embedded signer ID")
     # All windows from a video must share both signer and target label.
     for video_id in np.unique(video_ids):
         rows = video_ids == video_id
         if len(np.unique(signer_ids[rows])) != 1 or len(np.unique(labels[rows])) != 1:
             raise ValueError(f"inconsistent signer or label among windows for video {video_id}")
+    if np.any(signer_ids != "") and np.any(signer_ids == ""):
+        raise ValueError("partial signer coverage cannot be used for a split")
     use_signers = bool(np.all(signer_ids != ""))
     groups = signer_ids if use_signers else video_ids
     return GroupedWindows(
         features, labels, video_ids, signer_ids, groups,
         "signer_id" if use_signers else "video_id",
     )
+
+
+@reading("dataset")
+def replay_sources(dataset, directory, data, indices, mapping, wanted):
+    """Bind fresh decodes to the same held-out IDs, labels and available source hashes."""
+    selected = {data.video_ids[i]: mapping[data.labels[i]] for i in indices if mapping[data.labels[i]] in wanted}
+    if set(selected.values()) != wanted:
+        raise ValueError("Not all requested signs have held-out source videos")
+    paths = {}
+    for path in Path(directory).glob("*.mp4"):
+        video = normalize_video_id(path.name)
+        if video not in selected:
+            continue
+        gloss = path.stem.partition("-")[2]
+        if video in paths or _normalize_gloss(gloss) != _normalize_gloss(selected[video]):
+            raise ValueError(f"Duplicate or conflicting video for {video}")
+        paths[video] = path
+    if selected.keys() - paths.keys():
+        raise FileNotFoundError(f"Missing held-out MP4s: {sorted(selected.keys() - paths.keys())}")
+    with h5py.File(dataset, "r") as artifact:
+        doc = validate_manifest(artifact, mapping)
+    if doc:
+        for row in doc["sources"]:
+            if row["video"] in paths and source_digest(paths[row["video"]]) != row["sha256"]:
+                raise ValueError("Replay video fingerprint mismatch")
+    return paths
 
 
 @dataclass(frozen=True, slots=True)

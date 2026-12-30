@@ -16,6 +16,7 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
+from asl_stereo.dataset.provenance import environment, preprocessing
 from asl_stereo.artifact_validation import read_json, file_digest as sha256
 from asl_stereo.dataset.comparison_protocol import freeze_existing_partitions, load_partition
 from asl_stereo.artifact_io import read_artifacts, reading, staged_outputs, validate_output_paths, write_report
@@ -123,6 +124,7 @@ def run_aligned_bilstm(
             raise FileExistsError("This aligned BiLSTM trial already started; refusing automatic repeated test evaluation")
         artifact_hash = sha256(dataset_path)
         map_hash = sha256(map_path)
+        metadata_hash = sha256(metadata_path)
         class_map = load_class_map(map_path)
         partitions, membership_hash = freeze_existing_partitions(dataset_path, membership_path, metadata_path, class_map)
     run_dir = Path(experiment_dir) if experiment_dir is not None else (
@@ -167,6 +169,8 @@ def run_aligned_bilstm(
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
     scheduler = build_warmup_cosine_scheduler(optimizer, max_epochs=epochs, warmup_epochs=min(5, epochs))
     report = {
+        "metadata_sha256": metadata_hash, "class_map_sha256": map_hash,
+        "environment": environment(), "preprocessing": preprocessing(),
         "evaluation_scope": "unseen_signers", "group_key": "signer_id", "status": "training_validation_only",
         "protocol": {"experiment": "aligned_bilstm_v1", "selection": "validation_video_macro_f1_only",
                      "test_evaluation_count": 0, "test_feature_tensors_loaded_before_selection": False,

@@ -27,11 +27,23 @@ def _make_h5(path, sample_count: int = 8):
         partition: np.arange(sample_count, dtype=np.int64) % 3
         for partition in ("train", "val", "test")
     }
+    from asl_stereo.dataset.provenance import manifest, source_record
+
+    # Synthetic source identities for the same three independent fixture partitions.
+    sources = []
+    for number, part in enumerate(features, 1):
+        for index, label in enumerate(labels[part]):
+            video = f"{part}_{index}"
+            source = path.parent / f"{video}.fixture"
+            source.write_text(video)
+            sources.append(source_record(source, video, f"s{number}",
+                                         ("HELLO", "HELP", "THANK_YOU")[label], part, 1))
     return write_dataset_h5(
         path,
         features,
         labels,
         class_mapping={"HELLO": 0, "HELP": 1, "THANK_YOU": 2},
+        provenance=manifest(__file__, sources, seed=42),
         signer_ids={"train": ["s1"], "val": ["s2"], "test": ["s3"]},
     )
 

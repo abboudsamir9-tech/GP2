@@ -298,9 +298,15 @@ def load_dataset(path: Path) -> tuple[np.ndarray, np.ndarray, dict[int, str]]:
     import h5py
 
     with h5py.File(path, "r") as h5_file:
-        features = np.asarray(h5_file["features"], dtype=np.float32)
+        from asl_stereo.dataset.provenance import validate_manifest
+
+        features = np.asarray(h5_file["features"])
+        if (features.dtype != np.float32 or features.shape[1:] != (45, 138)
+                or not len(features) or not np.isfinite(features).all()):
+            raise ValueError("Expected finite float32 (N, 45, 138) feature windows")
         class_map = compact_map(h5_file)
         labels = compact_labels(h5_file, class_map)
+        validate_manifest(h5_file, class_map)
     return features, labels, class_map
 
 

@@ -7,8 +7,6 @@ change models/configs, or save images, videos or extracted landmarks.
 from __future__ import annotations
 
 import argparse
-import hashlib
-import json
 import math
 import sys
 from collections import defaultdict
@@ -18,11 +16,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 
 import cv2
-import h5py
 import numpy as np
 import torch
 
-from compare_baseline_robust_live import score
+from scripts.compare_baseline_robust_live import score
+from scripts.train_expanded_31_robust import frozen_split
+from asl_stereo.artifact_io import read_artifacts, staged_outputs, validate_output_paths
+from asl_stereo.artifact_validation import check_report, file_digest, read_json
+from asl_stereo.dataset.grouped_windows import load_grouped_windows, replay_sources
 from asl_stereo.landmarks import PoseHandsExtractor
 from asl_stereo.models import InferenceEngine, SignSequenceClassifier
 from asl_stereo.models.checkpoint import load_class_map
@@ -45,7 +46,7 @@ def decode_trajectory(path, target_fps=None):
         next_sample = 0.0
         decoded = 0
         shape = None
-        coordinates = []
+        coordinates, candidates = [], []
         with PoseHandsExtractor() as extractor:
             while True:
                 good, frame = cap.read()
@@ -60,25 +61,36 @@ def decode_trajectory(path, target_fps=None):
                     next_sample += 1.0 / rate
                 shape = (frame.shape[1], frame.shape[0])
                 result = extractor.process(frame, timestamp_ns=round(t * 1e9), frame_index=index)
+                candidates.append(extractor.last_hand_candidate)
                 coordinates.append(np.asarray(result.coordinates, dtype=np.float32).copy())
         if not coordinates:
             raise ValueError(f"No decoded samples: {path.name}")
-        return np.stack(coordinates), source_fps, rate, decoded, shape
+        return np.stack(coordinates), candidates, source_fps, rate, decoded, shape
     finally:
         cap.release()
 
 
-def segmented_clips(trajectory):
+def segmented_clips(trajectory, candidates=None):
     """Use the same segmentation rules as the dashboard, with an explicit EOF flush."""
     segmenter = GestureSegmenter()
     clips = []
-    for frame in trajectory:
-        completed = segmenter.append(frame)
+    if candidates is None:
+        candidates = [False] * len(trajectory)
+    for frame, candidate in zip(trajectory, candidates, strict=True):
+        completed = segmenter.append(frame, hand_candidate=candidate)
         if completed is not None:
             clips.append(completed)
     # A dataset video may end with the hand still visible. Simulate idle after EOF
     # only to close the final buffered sign; the synthetic frames are trimmed.
-    blank = np.full((46, 3), np.nan, dtype=np.float32)
+    if not len(trajectory) or not segmenter.recording_front:
+        return clips
+    last = trajectory[-1]
+    if (np.isinf(last).any() or not np.isfinite(last[42:]).all()
+            or any(not (np.isnan(h).all() or np.isfinite(h).all()) for h in (last[:21], last[21:42]))
+            or (candidates[-1] and not active_frame_mask(last[None])[0])):
+        return clips
+    blank = last.copy()
+    blank[:42] = np.nan
     for _ in range(segmenter.end_patience):
         completed = segmenter.append(blank)
         if completed is not None:
@@ -90,6 +102,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--signs", nargs="+", default=["FIND", "LOOK FOR"])
     p.add_argument("--fps", type=float, default=20.0)
+    p.add_argument("--metadata", type=Path, default=ROOT / "data/data.csv")
     p.add_argument("--dataset", type=Path, default=ROOT / "artifacts/expanded_31_v2/dataset.h5")
     p.add_argument("--videos-dir", type=Path, default=ROOT / "data/raw/videos")
     p.add_argument("--candidate-dir", type=Path, default=None, help="Optional experimental directory; otherwise use deployed robust weights and reports")
@@ -106,51 +119,49 @@ def main():
     cmap = load_class_map(ROOT / "configs/class_map.json")
     candidate_report = args.candidate_dir / "evaluation_metrics.json" if args.candidate_dir else ROOT / "reports/evaluation_metrics.json"
     candidate_model = args.candidate_dir / "optimized_model.pt" if args.candidate_dir else ROOT / "weights/optimized_model.pt"
-    experiment = json.loads(candidate_report.read_text(encoding="utf-8-sig"))
+    experiment = read_json(candidate_report)
     if experiment.get("status") != "complete" or experiment.get("class_order") != [cmap[i] for i in range(len(cmap))]:
         raise ValueError("Expected a completed robust training report with the deployed class map.")
     wanted = {" ".join(s.upper().replace("_", " ").split()) for s in args.signs}
     if not wanted <= set(cmap.values()):
         raise ValueError(f"Unknown signs: {sorted(wanted - set(cmap.values()))}")
-    if hashlib.sha256(args.dataset.read_bytes()).hexdigest() != experiment.get("dataset_sha256"):
-        raise ValueError("HDF5 hash differs from the robust training report; use the same dataset.")
+    with read_artifacts(args.dataset, args.metadata):
+        check_report(experiment, cmap, dataset=args.dataset)
+        if not experiment.get("dataset_sha256") or (
+            "metadata_sha256" in experiment and file_digest(args.metadata) != experiment["metadata_sha256"]
+        ):
+            raise ValueError("Missing dataset fingerprint or inconsistent metadata")
+        data = load_grouped_windows(args.dataset, metadata_csv=args.metadata, class_map=cmap)
+        split, _ = frozen_split(data, experiment, cmap)
+        paths = replay_sources(args.dataset, args.videos_dir, data, split["test"], cmap, wanted)
+    validate_output_paths(args.report, inputs=[candidate_model, candidate_report, args.dataset,
+                                              args.baseline_model, args.metadata, *paths.values()])
 
     engines = {}
     lines = ["Held-out dataset replay diagnostic", f"Signs: {', '.join(sorted(wanted))}",
              "Existing held-out videos (not new independent test data); no webcam.",
              f"Native and simulated {args.fps:g} FPS; segmentation and whole-clip comparison.",
              f"Confidence >= {args.confidence:.0%}; margin >= {InferenceEngine.MIN_MARGIN:.0%}.",
-             "EOF is flushed with blank landmark frames; no fabricated video frames.",
+             "EOF simulates hands down with the last valid pose. No video frames are fabricated.",
              "No camera geometry change is simulated. No images or landmarks saved."]
     for name, path, key in [
         ("BASELINE", args.baseline_model, "baseline_sha256"),
         ("ROBUST", candidate_model, "candidate_sha256"),
     ]:
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        if digest != experiment.get(key):
-            raise ValueError(f"{name} hash differs from training report; check the model path.")
-        engines[name] = InferenceEngine(SignSequenceClassifier(num_classes=len(cmap)), cmap, checkpoint_path=path)
+        with read_artifacts(path):
+            digest = file_digest(path)
+            if digest != experiment.get(key):
+                raise ValueError(f"{name} hash differs from training report; check the model path.")
+            engines[name] = InferenceEngine(SignSequenceClassifier(num_classes=len(cmap)), cmap, checkpoint_path=path)
         if not engines[name].feature_alignment_enabled:
             raise ValueError(f"{name} does not use the expected feature alignment.")
         lines.append(f"{name}: {path}; SHA256 {digest}")
 
-    heldout = set(experiment["split_summary"]["test"]["video_ids"])
-    with h5py.File(args.dataset, "r") as h:
-        if load_class_map(json.loads(h.attrs["class_map"])) != cmap:
-            raise ValueError("Dataset and deployed class maps differ.")
-        ids = h["video_ids"].asstr()[:]
-        labels = h["labels"][:]
-        features = h["features"][:]
+    ids, labels, features = data.video_ids, data.labels, data.features
     selected = defaultdict(list)
-    for i, (vid, label) in enumerate(zip(ids, labels, strict=True)):
-        if vid in heldout and cmap[int(label)] in wanted:
-            selected[str(vid)].append(i)
-    if not selected:
-        raise ValueError("No matching held-out source videos.")
-    paths = {path.stem.partition("-")[0]: path for path in args.videos_dir.glob("*.mp4")}
-    missing = sorted(set(selected) - set(paths))
-    if missing:
-        raise FileNotFoundError(f"Missing held-out MP4s: {missing}")
+    for i in split["test"]:
+        if cmap[labels[i]] in wanted:
+            selected[ids[i]].append(i)
 
     # Report correct-only output, any wrong output, or no output for each video.
     counts = defaultdict(lambda: [0, 0, 0])
@@ -187,12 +198,12 @@ def main():
         add(f"\n{word} | {vid}")
         evaluate_variant(word, "stored", [features[ix]])
         for tag, target in (("native", None), ("slow", args.fps)):
-            trajectory, source_fps, actual_rate, decoded, shape = decode_trajectory(paths[vid], target)
+            trajectory, candidates, source_fps, actual_rate, decoded, shape = decode_trajectory(paths[vid], target)
             active = int(active_frame_mask(trajectory).sum())
             add(f"  {tag}: {shape[0]}x{shape[1]}, {source_fps:.2f} source FPS, "
                 f"{actual_rate:.2f} replay target, {len(trajectory)}/{decoded} sampled, {active} active")
             evaluate_variant(word, f"{tag}-full", [windows(trajectory)])
-            clips = segmented_clips(trajectory)
+            clips = segmented_clips(trajectory, candidates)
             add(f"  {tag} segment lengths: {[len(clip) for clip in clips]}")
             evaluate_variant(word, f"{tag}-segmented", [windows(clip) for clip in clips])
 
@@ -204,8 +215,8 @@ def main():
             robust = counts[word, mode, "ROBUST"]
             add(f"{mode:19} BASELINE {'/'.join(map(str,baseline))} | ROBUST {'/'.join(map(str,robust))}")
     lines.append("\nThese results diagnose pipeline differences on already-used test videos, not new generalization accuracy.")
-    args.report.parent.mkdir(parents=True, exist_ok=True)
-    args.report.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with staged_outputs(args.report) as (stage,):
+        stage.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"\nSaved: {args.report}", flush=True)
 
 

@@ -277,6 +277,11 @@ def build_evaluation_report(
     videos = np.asarray(video_ids, dtype=str)
     if y.ndim != 1 or not len(y) or scores.shape != (len(y), len(class_map)) or videos.shape != y.shape:
         raise ValueError("test targets, probabilities and video IDs must align")
+    if (not np.isfinite(scores).all() or np.any(scores < 0) or np.any(scores > 1)
+            or np.any(np.abs(scores.sum(axis=1, dtype=np.float64) - 1) > 2e-5)):
+        raise ValueError("Expected a valid probability distribution per window")
+    if any(not video.strip() for video in videos):
+        raise ValueError("Evaluation requires non-empty source IDs")
     clip_targets, clip_predictions = [], []
     for video_id in dict.fromkeys(videos.tolist()):
         positions = np.flatnonzero(videos == video_id)

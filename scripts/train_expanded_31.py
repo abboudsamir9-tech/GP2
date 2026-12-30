@@ -1,4 +1,4 @@
-﻿"""Train an expanded vocabulary on a new signer-disjoint split.
+"""Train an expanded vocabulary on a new signer-disjoint split.
 Place in GP2/scripts/. Outputs are isolated until explicitly deployed.
 """
 
@@ -24,7 +24,7 @@ from asl_stereo.models.checkpoint import (
     save_training_checkpoint,
 )
 from asl_stereo.artifact_validation import file_digest
-from scripts.training_artifacts import evaluation_model
+from scripts.training_artifacts import evaluation_model, training_provenance
 from scripts.train_classifier import (
     SequenceDataset,
     build_evaluation_report,
@@ -68,6 +68,7 @@ EXPECTED = sorted(
 
 def main():
     p = argparse.ArgumentParser()
+    p.add_argument("--metadata", type=Path, default=ROOT / "data/data.csv")
     p.add_argument("--epochs", type=int, default=60)
     p.add_argument("--run-dir", type=Path, default=ROOT / "artifacts" / "expanded_31")
     args = p.parse_args()
@@ -75,7 +76,7 @@ def main():
         raise ValueError("epochs must be positive")
     out = args.run_dir.resolve()
     require_new_model_outputs(out)
-    with read_artifacts(out / "dataset.h5", out / "class_map.json"):
+    with read_artifacts(out / "dataset.h5", out / "class_map.json", args.metadata):
         return _train(args, out)
 
 
@@ -84,7 +85,7 @@ def _train(args, out):
     if list(cmap.values()) != EXPECTED:
         raise ValueError(f"Expected {EXPECTED}, got {cmap}")
     data = load_grouped_windows(
-        out / "dataset.h5", metadata_csv=ROOT / "data" / "data.csv", class_map=cmap
+        out / "dataset.h5", metadata_csv=args.metadata, class_map=cmap, require_manifest=True
     )
     if data.group_kind != "signer_id" or set(data.labels.tolist()) != set(cmap):
         raise ValueError("All classes need valid samples and known signer IDs")
@@ -106,6 +107,8 @@ def _train(args, out):
         )
     report = {
         "status": "training",
+        **training_provenance(out / "dataset.h5", args.metadata, out / "class_map.json", args.epochs, Path(__file__)),
+        "split_seed": split.seed,
         "audit": {"dataset_sha256_before": file_digest(out / "dataset.h5")},
         "class_order": list(cmap.values()),
         "split_summary": {},
@@ -119,6 +122,7 @@ def _train(args, out):
     for name in ("train", "val", "test"):
         ix = getattr(split, name)
         report["split_summary"][name] = {
+            "window_count": len(ix), "window_indices": ix.tolist(),
             "video_ids": sorted(set(data.video_ids[ix])),
             "signer_ids": sorted(set(data.signer_ids[ix])),
         }
@@ -210,6 +214,7 @@ def _train(args, out):
     y, scores = predict_test_windows(scripted, loader(split.test))
     report.update(build_evaluation_report(y, scores, data.video_ids[split.test], cmap))
     report["macro_f1"] = macro_f1_from_report(report)
+    report["candidate_sha256"] = file_digest(out / "optimized_model.pt")
     report["status"] = "complete"
     save_report()
     order = report["class_order"]

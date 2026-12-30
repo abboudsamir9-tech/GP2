@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import math
 import random
 import sys
 from pathlib import Path
 
+import h5py
 import numpy as np
 import torch
 from torch import nn
@@ -21,6 +23,8 @@ SOURCE_ROOT = PROJECT_ROOT / "src"
 if str(SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(SOURCE_ROOT))
 
+from asl_stereo.dataset.provenance import environment, validate_manifest
+from asl_stereo.artifact_validation import file_digest
 from asl_stereo.artifact_io import read_artifacts, staged_outputs, validate_output_paths
 from asl_stereo.dataset import HDF5SequenceDataset
 from asl_stereo.models import (
@@ -161,7 +165,8 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("batch size, epochs, learning rate, and patience must be positive")
     if args.num_workers < 0:
         raise SystemExit("num workers must be non-negative")
-    validate_output_paths(args.output_weights, args.class_map_out, inputs=(args.dataset_h5,))
+    args.report = args.output_weights.with_suffix(".training.json")
+    validate_output_paths(args.output_weights, args.class_map_out, args.report, inputs=(args.dataset_h5,))
     with read_artifacts(args.dataset_h5):
         return _train(args)
 
@@ -181,6 +186,19 @@ def _train(args):
         index: gloss for gloss, index in train_dataset.class_mapping.items()
     }
 
+    with h5py.File(args.dataset_h5, "r") as artifact:
+        doc = validate_manifest(artifact, index_to_gloss, required=True)
+    report = {
+        "dataset_sha256": file_digest(args.dataset_h5), "metadata_sha256": doc["metadata_sha256"],
+        "environment": environment(), "device": str(device), "preprocessing": doc["preprocessing"],
+        "parameters": {key: str(v) if isinstance(v, Path) else v for key, v in vars(args).items()},
+        "selection": "minimum validation loss", "history": [],
+        "split_seed": doc["split_seed"], "class_order": [index_to_gloss[i] for i in range(len(index_to_gloss))],
+        "training_script_sha256": file_digest(__file__),
+        "optimizer": "AdamW", "weight_decay": 1e-4, "label_smoothing": 0.1,
+        "augmentation": {"noise_std": train_dataset.noise_std,
+                         "frame_dropout_probability": train_dataset.frame_dropout_probability},
+    }
     loader_options = {
         "batch_size": args.batch_size,
         "num_workers": args.num_workers,
@@ -199,7 +217,8 @@ def _train(args):
     epochs_without_improvement = 0
     reached_target = False
     try:
-        with staged_outputs(args.output_weights, args.class_map_out) as (staged_checkpoint, staged_map):
+        with staged_outputs(args.output_weights, args.class_map_out, args.report) as staged:
+            staged_checkpoint, staged_map, staged_report = staged
             for epoch_index in range(args.epochs):
                 train_loss, train_accuracy = train_one_epoch(
                     model, train_loader, criterion, optimizer, device
@@ -221,7 +240,11 @@ def _train(args):
                     reached_target = True
                     LOGGER.info("Validation accuracy reached the 85%% target")
 
+                report["history"].append(dict(epoch=epoch_index + 1, train_loss=train_loss,
+                                              train_accuracy=train_accuracy, val_loss=val_loss,
+                                              val_accuracy=val_accuracy))
                 if val_loss < best_val_loss:
+                    report["selected_epoch"] = epoch_index + 1
                     best_val_loss = val_loss
                     best_val_accuracy = val_accuracy
                     epochs_without_improvement = 0
@@ -246,6 +269,8 @@ def _train(args):
                         break
             load_model_weights(model, staged_checkpoint, strict=True, class_map=index_to_gloss)
             save_class_map(index_to_gloss, staged_map)
+            report.update(checkpoint_sha256=file_digest(staged_checkpoint), class_map_sha256=file_digest(staged_map))
+            staged_report.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
     finally:
         train_dataset.close()
         val_dataset.close()

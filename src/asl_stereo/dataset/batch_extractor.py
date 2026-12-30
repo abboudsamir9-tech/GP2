@@ -16,6 +16,7 @@ from asl_stereo.contracts import FEATURE_COUNT, JOINT_COUNT
 from asl_stereo.artifact_io import staged_outputs
 from asl_stereo.landmarks import PoseHandsExtractor
 from asl_stereo.preprocessing import PreprocessingPipeline
+from asl_stereo.preprocessing.windows import STRIDE, WINDOW_SIZE, clip_feature_windows, slice_feature_windows
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,8 +45,8 @@ class BatchFeatureExtractor:
         holistic_factory: Any = PoseHandsExtractor,
         preprocessing_pipeline: PreprocessingPipeline | None = None,
     ) -> None:
-        if window_size <= 0 or stride <= 0:
-            raise ValueError("window_size and stride must be positive")
+        if (window_size, stride) != (WINDOW_SIZE, STRIDE):
+            raise ValueError("extraction requires window_size=45 and stride=8")
         self.audit_csv_dir = Path(audit_csv_dir)
         self.window_size = window_size
         self.stride = stride
@@ -83,7 +84,11 @@ class BatchFeatureExtractor:
                 raw_frames.append(np.array(landmark_frame.coordinates, copy=True))
                 frame_index += 1
         finally:
-            capture.release()
+            try:
+                capture.release()
+            finally:
+                # Python flags alone cannot reset the native tracking graphs.
+                self.close()
 
         if raw_frames:
             raw_sequence = np.ascontiguousarray(np.stack(raw_frames), dtype=np.float32)
@@ -93,22 +98,16 @@ class BatchFeatureExtractor:
 
         if frame_index == 0:
             return self._discarded(video_id, frame_index, audit_path, "video_has_no_frames")
-        processed = self._preprocessor.process_sequence(raw_sequence)
-        if not np.isfinite(processed).all():
-            return self._discarded(
-                video_id,
-                frame_index,
-                audit_path,
-                "unresolved_nan_after_preprocessing",
-            )
-        windows = self.segment_sequence(
-            processed, window_size=self.window_size, stride=self.stride
-        )
+        windows = self.feature_windows(raw_sequence)
         if windows.shape[0] == 0:
             return self._discarded(
-                video_id, frame_index, audit_path, "sequence_shorter_than_window"
+                video_id, frame_index, audit_path, "no_usable_active_windows"
             )
         return ExtractedVideo(video_id, frame_index, windows, audit_path)
+
+    def feature_windows(self, coordinates: npt.ArrayLike) -> npt.NDArray[np.float32]:
+        """Apply the same hand masks, interpolation, padding and recovery as serving."""
+        return clip_feature_windows(coordinates, pipeline=self._preprocessor)
 
     def export_audit_csv(
         self, video_id: str, coordinates: npt.ArrayLike
@@ -153,11 +152,9 @@ class BatchFeatureExtractor:
             raise ValueError("window_size and stride must be positive")
         if not np.isfinite(values).all():
             raise ValueError("features must contain only finite values")
-        starts = range(0, max(0, values.shape[0] - window_size + 1), stride)
-        windows = [values[start : start + window_size] for start in starts]
-        if not windows:
+        if not len(values):
             return np.empty((0, window_size, FEATURE_COUNT), dtype=np.float32)
-        return np.ascontiguousarray(np.stack(windows), dtype=np.float32)
+        return slice_feature_windows(values, window_size=window_size, stride=stride)
 
     def close(self) -> None:
         if self._extractor is not None:

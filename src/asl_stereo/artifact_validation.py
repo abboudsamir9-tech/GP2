@@ -109,6 +109,7 @@ def check_report(report, mapping, *, dataset=None, checkpoint=None):
     if not isinstance(report.get("audit", {}), dict) or not isinstance(report.get("protocol", {}), dict):
         raise ValueError("Invalid evaluation report metadata")
     for path, digest in (
+        (dataset, report.get("dataset_sha256")),
         (dataset, report.get("audit", {}).get("dataset_sha256_before")),
         (dataset, report.get("audit", {}).get("dataset_sha256_after")),
         (checkpoint, report.get("protocol", {}).get("selected_checkpoint_sha256")),

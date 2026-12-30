@@ -16,9 +16,10 @@ import numpy as np
 
 from asl_stereo.artifact_io import reading
 from asl_stereo.artifact_validation import (
-    check_report, compact_labels, compact_map, label_ids, read_json,
+    check_report, compact_labels, compact_map, file_digest, label_ids, read_json,
 )
 
+from .provenance import validate_manifest
 from .artifact_schema import check_dataset_format
 from .grouped_windows import _normalize_gloss, normalize_video_id, read_signer_metadata
 
@@ -41,13 +42,48 @@ def _version(path):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
+def verify_membership(recorded, videos, signers):
+    """Validate every recorded identity and row before selecting any samples."""
+    names = ("train", "val", "test")
+    if not isinstance(recorded, dict) or set(recorded) != set(names):
+        raise ValueError("Incomplete split summary")
+    covered = set()
+    indices = {}
+    for name in names:
+        part = recorded[name]
+        for field in ("video_ids", "signer_ids"):
+            values = part.get(field) if isinstance(part, dict) else None
+            if (not isinstance(values, list) or not values
+                    or not all(isinstance(v, str) and v and v.strip() == v for v in values)
+                    or len({v.casefold() for v in values}) != len(values)):
+                raise ValueError(f"Invalid or duplicate {field} in {name}")
+        ix = np.flatnonzero(np.isin(signers, part["signer_ids"]))
+        if set(videos[ix]) != set(part["video_ids"]) or set(signers[ix]) != set(part["signer_ids"]):
+            raise ValueError(f"{name} provenance differs from the recorded split; refusing to resplit")
+        count = part.get("window_count", len(ix))
+        rows = part.get("window_indices", ix.tolist())
+        if (type(count) is not int or count != len(ix) or not isinstance(rows, list)
+                or not all(type(i) is int for i in rows) or rows != ix.tolist()):
+            raise ValueError(f"Window membership mismatch in {name}")
+        identities = {(key, v.casefold()) for key in ("video_ids", "signer_ids") for v in part[key]}
+        if covered & identities:
+            raise ValueError("Video or signer leakage in recorded split")
+        covered.update(identities)
+        indices[name] = ix
+    if sorted(np.concatenate(list(indices.values())).tolist()) != list(range(len(videos))):
+        raise ValueError("Recorded partitions must cover every window exactly once")
+    return indices
+
+
 @reading("dataset_path", "membership_report", "metadata_csv")
 def freeze_existing_partitions(
     dataset_path: Path, membership_report: Path, metadata_csv: Path, class_map=None,
 ) -> tuple[dict[str, FrozenPartition], str]:
     """Use exact recorded train/val/test IDs, never regenerate a split."""
     report = read_json(membership_report)
-    recorded = report["split_summary"]
+    if "metadata_sha256" in report and file_digest(metadata_csv) != report["metadata_sha256"]:
+        raise ValueError("Metadata fingerprint mismatch")
+    recorded = report.get("split_summary")
     generation = _version(dataset_path)
     metadata = read_signer_metadata(metadata_csv)
     signer_map = dict(zip(metadata.video_id, metadata.signer_id, strict=True))
@@ -55,13 +91,19 @@ def freeze_existing_partitions(
         check_dataset_format(artifact, "compact")
         mapping = compact_map(artifact, class_map)
         check_report(report, mapping, dataset=dataset_path)
+        validate_manifest(artifact, mapping, metadata=metadata_csv)
         labels = compact_labels(artifact, mapping)
         videos = np.asarray([normalize_video_id(v) for v in _strings(artifact["video_ids"][:])])
         stored_signers = _strings(artifact["signer_ids"][:])
-        if artifact["features"].shape != (len(videos), 45, 138):
+        if stored_signers.shape != (len(videos),) or (np.any(stored_signers == "") and np.any(stored_signers != "")):
+            raise ValueError("Invalid embedded signer coverage")
+        if artifact["features"].dtype != np.float32 or artifact["features"].shape != (len(videos), 45, 138):
             raise ValueError("expected (N, 45, 138) features")
     glosses = dict(zip(metadata.video_id, metadata.gloss_label, strict=True))
+    targets = {}
     for video, label in zip(videos, labels, strict=True):
+        if targets.setdefault(video, label) != label:
+            raise ValueError("Inconsistent window labels for the same source")
         if glosses.get(video) and _normalize_gloss(glosses[video]) != _normalize_gloss(mapping[int(label)]):
             raise ValueError(f"metadata gloss mismatch for video {video}")
     if any(video not in signer_map for video in videos):
@@ -70,23 +112,11 @@ def freeze_existing_partitions(
     if np.any((stored_signers != "") & (stored_signers != signers)):
         raise ValueError("HDF5/CSV signer disagreement")
     partitions = {}
-    for name in ("train", "val", "test"):
-        expected_signers = set(recorded[name]["signer_ids"])
-        expected_videos = set(recorded[name]["video_ids"])
-        indices = np.flatnonzero(np.isin(signers, sorted(expected_signers)))
-        if set(videos[indices]) != expected_videos or set(signers[indices]) != expected_signers:
-            raise ValueError(f"{name} provenance differs from the recorded split; refusing to resplit")
+    for name, indices in verify_membership(recorded, videos, signers).items():
         partitions[name] = FrozenPartition(
-            name, tuple(indices.tolist()), tuple(sorted(expected_videos)), tuple(sorted(expected_signers)), generation,
+            name, tuple(indices.tolist()), tuple(sorted(set(videos[indices]))),
+            tuple(sorted(set(signers[indices]))), generation,
         )
-    for first, second in (("train", "val"), ("train", "test"), ("val", "test")):
-        if set(partitions[first].signer_ids) & set(partitions[second].signer_ids):
-            raise ValueError("signer leakage in recorded split")
-        if set(partitions[first].video_ids) & set(partitions[second].video_ids):
-            raise ValueError("video leakage in recorded split")
-    union = sorted(index for part in partitions.values() for index in part.indices)
-    if union != list(range(len(videos))):
-        raise ValueError("recorded partitions do not cover the artifact exactly once")
     manifest = {name: {"video_ids": part.video_ids, "signer_ids": part.signer_ids,
                        "indices": part.indices} for name, part in partitions.items()}
     digest = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()

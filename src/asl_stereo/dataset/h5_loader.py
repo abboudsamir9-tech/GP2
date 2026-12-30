@@ -40,7 +40,9 @@ class HDF5SequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
             raise FileNotFoundError(f"HDF5 dataset not found: {self.h5_path}")
         if partition not in {"train", "val", "test"}:
             raise ValueError("partition must be 'train', 'val', or 'test'")
-        if noise_std < 0.0:
+        if augment and partition != "train":
+            raise ValueError("augmentation is training-only")
+        if not np.isfinite(noise_std) or noise_std < 0.0:
             raise ValueError("noise_std must be non-negative")
         if not 0.0 <= frame_dropout_probability <= 1.0:
             raise ValueError("frame_dropout_probability must be in [0, 1]")
@@ -102,16 +104,23 @@ class HDF5SequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
             artifact[f"{self.partition}/features"][normalized_index],
             dtype=np.float32,
         )
+        if not np.isfinite(features).all():
+            raise ValueError("partition contains non-finite features")
         label = int(artifact[f"{self.partition}/labels"][normalized_index])
         tensor = torch.from_numpy(np.ascontiguousarray(features))
         if self.augment:
-            tensor = self._augment(tensor)
+            # Noise would otherwise erase the exact repeat-padding signal.
+            from asl_stereo.models.feature_alignment import align_feature_window
+            tensor = self._augment(align_feature_window(tensor.unsqueeze(0))[0])
         return tensor, torch.tensor(label, dtype=torch.long)
 
     def _augment(self, features: torch.Tensor) -> torch.Tensor:
         output = features.clone()
         if self.noise_std > 0.0:
             output.add_(torch.randn_like(output), alpha=self.noise_std)
+            for block in (slice(0, 63), slice(63, 126)):
+                neutral = (features[:, block] == 0).all(dim=1)
+                output[neutral, block] = 0
         if self.frame_dropout_probability > 0.0:
             dropped = torch.rand(output.shape[0]) < self.frame_dropout_probability
             output[dropped] = 0.0

@@ -6,8 +6,6 @@ The only written files are in a fresh experiment directory under artifacts/.
 from __future__ import annotations
 
 import argparse
-import hashlib
-import json
 import random
 import subprocess
 import sys
@@ -79,46 +77,20 @@ def frozen_split(data, previous, cmap):
         raise ValueError("Dataset has missing signer IDs. Check data/data.csv and preprocessing.")
     if previous.get("class_order") != [cmap[i] for i in sorted(cmap)]:
         raise ValueError("Baseline report class order differs from the 31-sign class map.")
-    membership = previous["split_summary"]
-    signers = {part: set(membership[part]["signer_ids"]) for part in PARTS}
-    original_videos = {part: set(membership[part]["video_ids"]) for part in PARTS}
-    for i, a in enumerate(PARTS):
-        if not signers[a]:
-            raise ValueError(f"Empty original signer membership: {a}")
-        for b in PARTS[i + 1:]:
-            if signers[a] & signers[b] or original_videos[a] & original_videos[b]:
-                raise ValueError("Baseline report partitions overlap; cannot compare safely.")
-    assigned = set.union(*signers.values())
-    observed = set(data.signer_ids.tolist())
-    unknown = sorted(observed - assigned)
-    if unknown:
-        raise ValueError(f"Dataset has signers outside the frozen split: {unknown}")
-    indices, summary = {}, {}
-    for part in PARTS:
-        ix = np.flatnonzero(np.isin(data.signer_ids, sorted(signers[part])))
-        if not len(ix):
-            raise ValueError(f"Empty {part} partition.")
+    from asl_stereo.dataset.comparison_protocol import verify_membership
+
+    indices = verify_membership(previous.get("split_summary"), data.video_ids, data.signer_ids)
+    summary = {}
+    for part, ix in indices.items():
         if set(data.labels[ix].tolist()) != set(cmap):
-            raise ValueError(f"Not all 31 classes are represented in {part}. Do not regenerate the split.")
-        videos = set(data.video_ids[ix].tolist())
-        wrong_partition = videos & set.union(*(original_videos[p] for p in PARTS if p != part))
-        if wrong_partition:
-            raise ValueError(f"Videos crossed baseline partitions: {sorted(wrong_partition)}")
+            raise ValueError(f"Missing classes in {part}. Do not regenerate the split.")
         summary[part] = {
             "signer_ids": sorted(set(data.signer_ids[ix].tolist())),
-            "video_ids": sorted(videos),
+            "video_ids": sorted(set(data.video_ids[ix].tolist())),
             "window_count": int(len(ix)),
-            "missing_baseline_videos": sorted(original_videos[part] - videos),
-            "additional_videos": sorted(videos - original_videos[part]),
+            "window_indices": ix.tolist(),
         }
-        indices[part] = ix
-    if sum(len(ix) for ix in indices.values()) != len(data.labels):
-        raise ValueError("Some windows were not assigned, or were assigned twice.")
     return indices, summary
-
-
-def sha256(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def main():
@@ -135,7 +107,9 @@ def main():
         p.error("--epochs must be positive")
 
     sys.path[:0] = [str(ROOT), str(ROOT / "src")]
-    import h5py
+    from asl_stereo.artifact_io import read_artifacts, write_report
+    from asl_stereo.artifact_validation import check_report, file_digest, read_json
+    from scripts.training_artifacts import evaluation_model, training_provenance
     import torch
     from torch import nn
     from torch.utils.data import DataLoader
@@ -153,25 +127,45 @@ def main():
     artifact_root = (ROOT / "artifacts").resolve()
     if out == artifact_root or artifact_root not in out.parents:
         raise ValueError("--run-dir must be a new folder inside artifacts/.")
-    if not args.check_only and out.exists() and any(out.iterdir()):
-        raise FileExistsError(f"Run directory is not empty: {out}. Use a different --run-dir.")
-    cmap = load_class_map(dataset.with_name("class_map.json"))
-    if len(cmap) != 31 or cmap != load_class_map(ROOT / "configs/class_map.json"):
-        raise ValueError("Dataset and deployed class maps must match and contain 31 signs.")
-    with h5py.File(dataset, "r") as artifact:
-        if "class_map" not in artifact.attrs or load_class_map(json.loads(artifact.attrs["class_map"])) != cmap:
-            raise ValueError("HDF5 class map does not match its adjacent class_map.json.")
-
-    previous = json.loads(args.baseline_report.read_text(encoding="utf-8-sig"))
-    data = load_grouped_windows(dataset, metadata_csv=args.metadata, class_map=cmap)
-    split, membership = frozen_split(data, previous, cmap)
+    if not args.check_only and out.exists():
+        raise FileExistsError(f"Run directory already exists: {out}. Use a different --run-dir.")
+    vocabulary = dataset.with_name("class_map.json")
+    baseline_path = args.baseline_model.resolve()
+    with read_artifacts(dataset, vocabulary, args.metadata, args.baseline_report, baseline_path):
+        cmap = load_class_map(vocabulary)
+        if len(cmap) != 31 or cmap != load_class_map(ROOT / "configs/class_map.json"):
+            raise ValueError("Dataset and deployed class maps must match and contain 31 signs.")
+        previous = read_json(args.baseline_report)
+        provenance = training_provenance(dataset, args.metadata, vocabulary, args.epochs, Path(__file__))
+        provenance.update(baseline_report_sha256=file_digest(args.baseline_report),
+                          baseline_sha256=file_digest(baseline_path))
+        check_report(previous, cmap, dataset=dataset)
+        if previous.get("status") != "complete":
+            raise ValueError("A complete baseline report is required")
+        # The archived pre-robust report has no hashes. Its later comparison binds
+        # all three artifacts and is the only supported legacy exception.
+        if not previous.get("dataset_sha256"):
+            reference = read_json(ROOT / "reports/evaluation_metrics.json")
+            for key in ("baseline_report_sha256", "baseline_sha256", "dataset_sha256"):
+                if reference.get(key) != provenance[key]:
+                    raise ValueError(f"Unverified legacy baseline: {key}")
+        else:
+            for key, value in (("metadata_sha256", provenance["metadata_sha256"]),
+                               ("class_map_sha256", provenance["class_map_sha256"]),
+                               ("candidate_sha256", provenance["baseline_sha256"])):
+                if previous.get(key) != value:
+                    raise ValueError(f"Unverified baseline: {key}")
+        data = load_grouped_windows(dataset, metadata_csv=args.metadata, class_map=cmap,
+                                    require_manifest=bool(previous.get("dataset_sha256")))
+        split, membership = frozen_split(data, previous, cmap)
+        baseline_engine = InferenceEngine(
+            SignSequenceClassifier(num_classes=len(cmap)), cmap, checkpoint_path=baseline_path
+        )
     print(f"Dataset: {len(data.labels)} windows; {len(cmap)} classes; {len(set(data.video_ids))} videos.", flush=True)
     for part in PARTS:
         entry = membership[part]
         print(f"{part}: {entry['window_count']} windows, {len(entry['video_ids'])} videos, "
-              f"{len(entry['signer_ids'])} signers; "
-              f"{len(entry['missing_baseline_videos'])} missing / "
-              f"{len(entry['additional_videos'])} additional baseline videos.", flush=True)
+              f"{len(entry['signer_ids'])} signers.", flush=True)
 
     class RobustAugmentor:
         def __init__(self, seed=42):
@@ -193,10 +187,6 @@ def main():
     np.random.seed(42)
     torch.manual_seed(42)
     torch.set_num_threads(1)
-    baseline_path = args.baseline_model.resolve()
-    baseline_engine = InferenceEngine(
-        SignSequenceClassifier(num_classes=len(cmap)), cmap, checkpoint_path=baseline_path
-    )
     if not baseline_engine.feature_alignment_enabled:
         raise ValueError("Expected an aligned 31-class baseline model.")
     sample = data.features[split["train"][0]].copy()
@@ -219,16 +209,16 @@ def main():
     random.seed(42)
     np.random.seed(42)
     torch.manual_seed(42)
-    out.mkdir(parents=True, exist_ok=True)
+    out.mkdir(parents=True, exist_ok=False)
     save_class_map(cmap, out / "class_map.json")
+    provenance["output_class_map_sha256"] = file_digest(out / "class_map.json")
     report = {
         "status": "training",
         "dataset": str(dataset),
-        "dataset_sha256": sha256(dataset),
+        **provenance,
+        "class_order": [cmap[i] for i in range(len(cmap))],
         "baseline_model": str(baseline_path),
-        "baseline_sha256": sha256(baseline_path),
         "baseline_report": str(args.baseline_report.resolve()),
-        "baseline_report_sha256": sha256(args.baseline_report.resolve()),
         "split_summary": membership,
         "protocol": {
             "source": "frozen baseline signer memberships",
@@ -242,7 +232,7 @@ def main():
     }
 
     def save_report():
-        (out / "evaluation_metrics.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+        write_report(out / "evaluation_metrics.json", report)
 
     def loader(part, training=False):
         ix = split[part]
@@ -282,6 +272,7 @@ def main():
             best, bad = f1, 0
             save_training_checkpoint(model, checkpoint, num_classes=len(cmap), window_size=45,
                                      feature_dim=138, epoch=epoch, best_val_acc=val_metrics["test_accuracy"], class_map=cmap)
+            report["protocol"]["selected_checkpoint_sha256"] = file_digest(checkpoint)
             report["best_checkpoint_epoch"] = epoch
         else:
             bad += 1
@@ -298,9 +289,8 @@ def main():
                     "--output-model", str(out / "optimized_model.pt"),
                     "--class-map", str(out / "class_map.json"),
                     "--report-out", str(out / "quantization_benchmark.json")], check=True)
-    candidate_engine = InferenceEngine(SignSequenceClassifier(num_classes=len(cmap)), cmap,
-                                       checkpoint_path=out / "optimized_model.pt")
-    report["candidate_validation"] = metrics(candidate_engine.model, "val")
+    candidate = evaluation_model(out, cmap, report)
+    report["candidate_validation"] = metrics(candidate, "val")
     report["validation_preference"] = (
         "candidate" if report["candidate_validation"]["macro_f1"] > report["baseline_validation"]["macro_f1"]
         else "baseline"
@@ -309,9 +299,9 @@ def main():
     save_report()
 
     report["baseline_test"] = metrics(baseline_engine.model, "test")
-    candidate_test = metrics(candidate_engine.model, "test")
+    candidate_test = metrics(candidate, "test")
     report.update(candidate_test)
-    report["candidate_sha256"] = sha256(out / "optimized_model.pt")
+    report["candidate_sha256"] = file_digest(out / "optimized_model.pt")
     report["status"] = "complete"
     save_report()
 

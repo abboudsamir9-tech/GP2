@@ -23,9 +23,11 @@ SOURCE_ROOT = PROJECT_ROOT / "src"
 if str(SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(SOURCE_ROOT))
 
-from asl_stereo.artifact_validation import label_ids
+from asl_stereo.artifact_validation import file_digest, label_ids
 from asl_stereo.contracts import FEATURE_COUNT, JOINT_COUNT
 from asl_stereo.dataset import load_signer_metadata
+from asl_stereo.dataset.grouped_windows import read_signer_metadata, _normalize_gloss
+from asl_stereo.dataset.provenance import encode_manifest, manifest, source_record, validate_manifest
 from asl_stereo.dataset.artifact_schema import validate_written_dataset
 from asl_stereo.artifact_io import staged_outputs, validate_output_paths
 from asl_stereo.landmarks import PoseHandsExtractor
@@ -126,6 +128,7 @@ def write_dataset(
     source_video_count: int,
     video_ids: npt.ArrayLike | None = None,
     signer_ids: npt.ArrayLike | None = None,
+    extraction: dict | None = None,
 ) -> Path:
     feature_array = np.asarray(features, dtype=np.float32)
     normalized_map = load_class_map(class_map)
@@ -161,6 +164,9 @@ def write_dataset(
         "source_video_count": int(source_video_count),
         "class_map": json.dumps({str(index): gloss for index, gloss in normalized_map.items()}, sort_keys=True),
     }
+    if extraction is not None:
+        attributes["schema_version"] = 2
+        provenance["source_manifest"] = encode_manifest(extraction)
     arrays = {"features": feature_array, "labels": label_array, **provenance}
     with staged_outputs(output) as (staged,):
         with h5py.File(staged, "w") as h5_file:
@@ -181,6 +187,7 @@ def write_dataset(
                 h5_file.create_dataset(name, data=identifiers, dtype=h5py.string_dtype("utf-8"))
             for name, value in attributes.items():
                 h5_file.attrs[name] = value
+            validate_manifest(h5_file, normalized_map)
         validate_written_dataset(staged, layout="compact", arrays=arrays, attributes=attributes)
     return output
 
@@ -203,7 +210,19 @@ def preprocess_dataset(
         output_h5, class_map_out,
         inputs=[record.path for record in records] + ([metadata_csv] if metadata_csv is not None else []),
     )
+    metadata_hash = file_digest(metadata_csv) if metadata_csv else None
     signer_map = load_signer_metadata(metadata_csv)
+    if len({r.video_id.casefold() for r in records}) != len(records):
+        raise ValueError("Duplicate video identity in source directory")
+    sources = []
+    if signer_map:
+        metadata = read_signer_metadata(metadata_csv).set_index("video_id")
+        for record in records:
+            if record.video_id not in signer_map:
+                raise ValueError(f"Missing metadata for {record.video_id}")
+            gloss = metadata.loc[record.video_id, "gloss_label"]
+            if gloss and _normalize_gloss(gloss) != _normalize_gloss(record.gloss):
+                raise ValueError(f"Metadata gloss mismatch for {record.video_id}")
 
     feature_batches: list[npt.NDArray[np.float32]] = []
     label_batches: list[npt.NDArray[np.int64]] = []
@@ -214,6 +233,9 @@ def preprocess_dataset(
 
     for position, record in enumerate(records, start=1):
         print(f"[{position:>3}/{len(records)}] {record.path.name}", flush=True)
+        if signer_map:
+            sources.append(source_record(record.path, record.video_id, signer_map[record.video_id],
+                                         record.gloss, "compact", 0, "no_finite_windows"))
         try:
             trajectory = extract_landmark_trajectory(record.path)
             windows, rejected = prepare_feature_windows(
@@ -237,6 +259,8 @@ def preprocess_dataset(
                 skipped.append(record.path.name)
                 print("  warning: no finite windows produced", file=sys.stderr)
                 continue
+            if signer_map:
+                sources[-1].update(count=len(windows), rejection=None)
             feature_batches.append(windows)
             label_batches.append(
                 np.full(windows.shape[0], gloss_to_id[record.gloss], dtype=np.int64)
@@ -244,6 +268,8 @@ def preprocess_dataset(
             video_batches.append(np.full(windows.shape[0], record.video_id, dtype=object))
             signer_batches.append(np.full(windows.shape[0], signer_map.get(record.video_id, ""), dtype=object))
         except (OSError, RuntimeError, ValueError) as error:
+            if signer_map:
+                sources[-1].update(rejection=str(error) or type(error).__name__)
             skipped.append(record.path.name)
             print(f"  warning: skipped ({error})", file=sys.stderr)
 
@@ -252,6 +278,9 @@ def preprocess_dataset(
 
     features = np.ascontiguousarray(np.concatenate(feature_batches), dtype=np.float32)
     labels = np.ascontiguousarray(np.concatenate(label_batches), dtype=np.int64)
+    extraction = manifest(metadata_csv, sources) if signer_map else None
+    if extraction and extraction["metadata_sha256"] != metadata_hash:
+        raise ValueError("Metadata changed during extraction")
     # The HDF5 file is the dataset's primary output, so publish it last.
     with staged_outputs(class_map_out, output_h5) as (staged_map, staged_dataset):
         write_dataset(
@@ -262,6 +291,7 @@ def preprocess_dataset(
             source_video_count=len(records) - len(skipped),
             video_ids=np.concatenate(video_batches),
             signer_ids=np.concatenate(signer_batches),
+            extraction=extraction,
         )
         save_class_map(class_map, staged_map)
         with h5py.File(staged_dataset, "r") as artifact:
