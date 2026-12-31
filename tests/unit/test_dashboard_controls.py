@@ -38,7 +38,7 @@ def test_settings_keyboard_toggle_and_cancel(app):
         QTest.keyClick(dialog.side_camera_spin, Qt.Key_Tab)
         assert dialog.confidence_slider.hasFocus()
         QTest.keyClick(dialog.confidence_slider, Qt.Key_Right)
-        assert dialog.confidence_value.text() == "41%"
+        assert dialog.confidence_value.text() == "76%"
         assert settings.side_camera_index == 2
         dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.Cancel).click()
         assert settings == RuntimeSettings()
@@ -242,6 +242,91 @@ def test_confidence_percent_input_validation_and_apply(app):
         assert settings.confidence_threshold == pytest.approx(.65)
     finally:
         dialog.close()
+
+
+def test_confidence_default_live_apply_and_new_launch(app, monkeypatch):
+    from types import SimpleNamespace
+    from asl_stereo.models import InferenceEngine
+    from asl_stereo.preprocessing import PreprocessingPipeline
+    from tests.fixtures.synthetic_landmarks import make_normalized_motion
+
+    class Engine:
+        class_map = {0: "HELLO", 1: "NO", 2: "YES"}
+
+        def predict(self, tensor):
+            return SimpleNamespace(probabilities=(0.70, 0.20, 0.10), latency_ms=1.0)
+
+    class CameraStub(PipelineWorker):
+        def run(self):
+            self._stop_event.wait(10)
+
+    workers = []
+
+    def factory(settings):
+        worker = CameraStub(settings, inference_engine=Engine())
+        workers.append(worker)
+        return worker
+
+    def adjust(dialog):
+        assert dialog.confidence_value.value() == 75
+        dialog.confidence_value.setValue(65)
+        dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.Ok).click()
+        return dialog.result()
+
+    def cancel(dialog):
+        assert dialog.confidence_slider.value() == 65
+        dialog.confidence_slider.setValue(90)
+        dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.Cancel).click()
+        return dialog.result()
+
+    def classify(worker):
+        worker._classify_gesture(
+            make_normalized_motion(12), PreprocessingPipeline(), timestamp_ns=1
+        )
+        app.processEvents()
+
+    window = MainWindow(worker_factory=factory)
+    try:
+        assert window.settings.confidence_threshold == pytest.approx(0.75)
+        window.start_pipeline()
+        first = window.worker
+        engine = first.inference_engine
+        assert first._confidence_threshold == pytest.approx(0.75)
+        assert InferenceEngine.MIN_MARGIN == pytest.approx(0.15)
+        classify(first)
+        assert window.ticker.text == ""
+        monkeypatch.setattr(SettingsDialog, "exec_", adjust)
+        window.open_settings()
+        assert window.settings.confidence_threshold == pytest.approx(0.65)
+        assert first._confidence_threshold == pytest.approx(0.65)
+        assert window.worker is first and first.inference_engine is engine
+        assert first.isRunning() and not first._stop_event.is_set() and len(workers) == 1
+        classify(first)
+        assert window.ticker.text == "HELLO"
+        monkeypatch.setattr(SettingsDialog, "exec_", cancel)
+        window.open_settings()
+        assert first._confidence_threshold == pytest.approx(0.65)
+        assert window.settings.confidence_threshold == pytest.approx(0.65)
+    finally:
+        window.stop_pipeline()
+        assert window.worker.wait(1500)
+        window.close()
+        app.processEvents()
+
+    relaunched = MainWindow(worker_factory=factory)
+    try:
+        relaunched.start_pipeline()
+        assert relaunched.settings.confidence_threshold == pytest.approx(0.75)
+        assert relaunched.worker._confidence_threshold == pytest.approx(0.75)
+        assert SettingsDialog(relaunched.settings).confidence_value.value() == 75
+        classify(relaunched.worker)
+        assert relaunched.ticker.text == ""
+        assert len(workers) == 2
+    finally:
+        relaunched.stop_pipeline()
+        assert relaunched.worker.wait(1500)
+        relaunched.close()
+        app.processEvents()
 
 
 def test_dual_preview_fallback_keeps_equal_views(app):

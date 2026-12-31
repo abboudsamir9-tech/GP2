@@ -23,7 +23,12 @@ from ui import MainWindow
 def main() -> int:
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     application = QApplication(sys.argv)
-    window = MainWindow()
+    if "--diagnostics" in sys.argv:
+        from ui.attempt_diagnostics import DiagnosticWindow
+
+        window = DiagnosticWindow()
+    else:
+        window = MainWindow()
     previous_sigint = signal.getsignal(signal.SIGINT)
     signal.signal(signal.SIGINT, lambda signum, frame: window.close())
     # Periodically return to Python so Ctrl+C is serviced while Qt is idle.

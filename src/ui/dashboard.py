@@ -9,7 +9,7 @@ from collections import deque
 from collections.abc import Callable, MutableMapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal, pyqtSlot
@@ -55,6 +55,9 @@ from .qt_messages import map_telemetry, prediction_text
 from .text_ticker import TranslationTicker
 from .theme import ACTIVE, DANGER, MUTED, THEME, WARNING, button, icon, label
 from .video_widget import VideoWidget
+
+if TYPE_CHECKING:
+    from .attempt_diagnostics import Attempt, Diagnostics
 
 LOGGER = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -102,7 +105,7 @@ def _append_observation(
 class RuntimeSettings:
     front_camera_index: int = 0
     side_camera_index: int = 1
-    confidence_threshold: float = 0.40
+    confidence_threshold: float = 0.75
     stereo_enabled: bool = False  # Dual-camera display requested; fusion requires calibration.
 
 
@@ -119,6 +122,7 @@ class PipelineWorker(QThread):
         settings: RuntimeSettings,
         *,
         inference_engine: InferenceEngine | None = None,
+        diagnostics: Diagnostics | None = None,
         calibration: StereoCalibration | None = None,
         camera_factory: Callable[..., CameraWorker] = CameraWorker,
         extractor_factory: Callable[..., PoseHandsExtractor] = PoseHandsExtractor,
@@ -128,6 +132,7 @@ class PipelineWorker(QThread):
         super().__init__(parent)
         self.settings = replace(settings)
         self.inference_engine = inference_engine
+        self.diagnostics = diagnostics
         self.calibration = calibration  # Load disk calibration after front-camera discovery.
         self._provided_calibration = calibration
         self._monotonic_ns = monotonic_ns
@@ -335,6 +340,8 @@ class PipelineWorker(QThread):
                             raise ModelArtifactError(f"Invalid warm-up result: {error}") from error
                     engine.last_latency_ms = None
                 self.inference_engine = engine
+                if self.diagnostics is not None:
+                    self.diagnostics.model_loaded(artifact, engine.feature_alignment_enabled)
             except ModelArtifactError as error:
                 last_error = error
                 failures.append(f"{artifact}: {error}")
@@ -621,6 +628,7 @@ class PipelineWorker(QThread):
             matcher = StereoMatcher(self.calibration, fallback_scope="frame")
             preprocessor = PreprocessingPipeline()
             segmenter = GestureSegmenter()
+            diagnostics = self.diagnostics
             frame_count = 0
             fps_started = time.perf_counter()
             last_front_time = time.monotonic()
@@ -630,6 +638,8 @@ class PipelineWorker(QThread):
             recovery_candidate = None
 
             while not self._stop_event.is_set():
+                if diagnostics is not None:
+                    diagnostics.tick(segmenter, self._monotonic_ns())
                 segmenter.expire_capture(self._monotonic_ns())
                 if not front_camera.is_running:
                     raise RuntimeError(f"front camera stopped: {front_camera.last_error!r}")
@@ -760,6 +770,8 @@ class PipelineWorker(QThread):
                         })
         except Exception as error:
             if not self._stop_event.is_set():
+                if self.diagnostics is not None:
+                    self.diagnostics.interrupted()
                 LOGGER.exception("Vision worker failed")
                 self.error_occurred.emit(f"{type(error).__name__}: {error}")
                 self._stop_event.set()
@@ -772,7 +784,11 @@ class PipelineWorker(QThread):
         self, camera: CameraWorker, first: TimestampedFrame | None, *, timeout: float = 0.01,
     ) -> TimestampedFrame | None:
         record = first if _fresh_bgr(first, self._monotonic_ns()) else camera.get_frame(timeout=timeout)
-        return record if camera.is_running and _fresh_bgr(record, self._monotonic_ns()) else None
+        if camera.is_running and _fresh_bgr(record, self._monotonic_ns()):
+            return record
+        if record is not None and self.diagnostics is not None:
+            self.diagnostics.drop("stale_or_invalid")
+        return None
 
     def _display_loop(self, front_camera: CameraWorker) -> None:
         next_display_at = time.perf_counter()
@@ -952,7 +968,10 @@ class PipelineWorker(QThread):
         frame_count: int,
         fps_started: float,
     ) -> None:
+        diagnostics = self.diagnostics
         if not _fresh_bgr(frame, self._monotonic_ns()):
+            if diagnostics is not None:
+                diagnostics.drop("stale_or_invalid")
             return
         landmarks = front_extractor.process(
             frame.frame_buffer,
@@ -960,8 +979,12 @@ class PipelineWorker(QThread):
             frame_index=frame.frame_index,
         )
         if not _fresh_bgr(frame, self._monotonic_ns()):
+            if diagnostics is not None:
+                diagnostics.drop("stale_or_invalid")
             return
         if not segmenter.accept_capture(frame):
+            if diagnostics is not None:
+                diagnostics.drop("capture_rejected")
             return
         with self._overlay_lock:
             self._front_overlay_results = front_extractor.last_results
@@ -969,10 +992,12 @@ class PipelineWorker(QThread):
             self._side_overlay_results = None
             self._side_overlay_camera = None
 
+        attempt = None
+        if diagnostics is not None:
+            attempt = diagnostics.observe(frame.timestamp_ns, landmarks.coordinates)
+        clip = _append_observation(segmenter, landmarks.coordinates, front_extractor)
         confidence = self._classify_gesture(
-            _append_observation(segmenter, landmarks.coordinates, front_extractor),
-            preprocessor,
-            timestamp_ns=frame.timestamp_ns,
+            clip, preprocessor, timestamp_ns=frame.timestamp_ns, attempt=attempt,
         )
         fps = self._record_extraction()
         with self._resource_lock:
@@ -1043,6 +1068,7 @@ class PipelineWorker(QThread):
         preprocessor: PreprocessingPipeline,
         *,
         timestamp_ns: int,
+        attempt: Attempt | None = None,
     ) -> float:
         """Classify one finished sign and emit it if the model is sure enough.
 
@@ -1057,8 +1083,15 @@ class PipelineWorker(QThread):
             raise RuntimeError("Inference engine is not initialized")
         import torch
 
-        windows = clip_feature_windows(clip, pipeline=preprocessor)
+        if attempt is None:
+            windows = clip_feature_windows(clip, pipeline=preprocessor)
+        else:
+            windows = clip_feature_windows(
+                clip, pipeline=preprocessor, diagnostics=attempt.completed_clip(len(clip)),
+            )
         if len(windows) == 0:
+            if attempt is not None:
+                attempt.finish("windows", "zero_windows")
             print(
                 "[GUI DEBUG] Sign ignored: tracking was lost for too long "
                 f"({len(clip)} frames)",
@@ -1073,6 +1106,8 @@ class PipelineWorker(QThread):
                 self.inference_engine.predict(window.unsqueeze(0)) for window in tensor
             ]
         except InvalidModelOutput as error:
+            if attempt is not None:
+                attempt.finish("inference", "invalid_model_output")
             LOGGER.warning("Ignoring gesture with invalid model output: %s", error)
             return self._last_confirmed_confidence
         probabilities = np.mean([result.probabilities for result in results], axis=0)
@@ -1093,6 +1128,8 @@ class PipelineWorker(QThread):
             inference_duration_ms=latency_ms,
             window_end_timestamp_ns=timestamp_ns,
         )
+        if attempt is not None:
+            attempt.decision(decision, labels, probabilities, threshold)
         print(
             f"[GUI DEBUG] Sign ({len(clip)} frames, {len(windows)} window(s)): "
             f"conf={decision.top1_confidence:.2f} "
@@ -1102,6 +1139,8 @@ class PipelineWorker(QThread):
         )
         if decision.accepted:
             self._last_confirmed_confidence = decision.top1_confidence
+            if self.diagnostics is not None:
+                self.diagnostics.deliveries.append(attempt)
             self.prediction_ready.emit(
                 decision.label, decision.top1_confidence, latency_ms
             )
@@ -1620,6 +1659,10 @@ class MainWindow(QMainWindow):
 
     @pyqtSlot(str, float, float)
     def _handle_prediction(self, gloss: str, confidence: float, latency_ms: float) -> None:
+        diagnostics = getattr(self.sender(), "diagnostics", None)
+        attempt = diagnostics.deliveries.popleft() if diagnostics and diagnostics.deliveries else None
+        if attempt is not None:
+            attempt.handler_reached()
         if self._stopping or self._close_requested:
             return  # A late inference must not overwrite the failure status.
         if self.sender() is not None and self.sender() is not self.worker:
@@ -1632,6 +1675,8 @@ class MainWindow(QMainWindow):
             "Last detected: " + prediction_text(gloss, confidence, latency_ms)
         )
         appended = self.ticker.add_gloss(gloss)
+        if attempt is not None:
+            attempt.displayed(appended)
         print(
             f"[GUI DEBUG] Translation ticker "
             f"{'updated' if appended else 'debounced'}",

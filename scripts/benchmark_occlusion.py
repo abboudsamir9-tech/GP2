@@ -91,7 +91,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=PROJECT_ROOT / "reports" / "occlusion_benchmark.json",
     )
     parser.add_argument("--confidence", type=float, default=0.40,
-                        help="Completed-gesture confidence threshold (dashboard default 0.40).")
+                        help="Completed-gesture confidence threshold (benchmark default 0.40).")
     parser.add_argument("--trajectory-figure", action="store_true",
                         help="Explicitly export a potentially sensitive joint trajectory plot.")
     parser.add_argument(

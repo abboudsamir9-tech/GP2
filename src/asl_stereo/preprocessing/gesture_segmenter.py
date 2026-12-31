@@ -10,6 +10,7 @@ have been gone for a short moment.  One raise of the hands gives one clip.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from enum import Enum
 
 import numpy as np
@@ -65,6 +66,7 @@ class GestureSegmenter:
         min_frames: int = MIN_GESTURE_FRAMES,
         end_patience: int = END_PATIENCE_FRAMES,
         max_frames: int = MAX_GESTURE_FRAMES,
+        on_discard: Callable[[str, int], None] | None = None,
     ) -> None:
         if min_frames < 1 or end_patience < 1:
             raise ValueError("min_frames and end_patience must be positive")
@@ -73,6 +75,7 @@ class GestureSegmenter:
         self.min_frames = min_frames
         self.end_patience = end_patience
         self.max_frames = max_frames
+        self.on_discard = on_discard
         self._state = GestureState.WAITING
         self._frames: list[npt.NDArray[np.float32]] = []
         self._active_count = 0
@@ -90,9 +93,11 @@ class GestureSegmenter:
     def state(self) -> GestureState:
         return self._state
 
-    def interrupt(self) -> None:
+    def interrupt(self, reason: str = "capture_interrupted") -> None:
         """Discard an unfinished sign; rearm only after observed hands-down."""
         was_active = self._state is not GestureState.WAITING
+        if self.on_discard is not None and self._state is GestureState.RECORDING:
+            self.on_discard(reason, len(self._frames))
         self.reset()
         if was_active:
             self._state = GestureState.LOWER_HANDS
@@ -101,7 +106,7 @@ class GestureSegmenter:
         """A prolonged lack of usable observations is not hands-down evidence."""
         if (self._last_capture_ns is not None
                 and now_ns - self._last_capture_ns >= FRAME_FRESHNESS_NS):
-            self.interrupt()
+            self.interrupt("capture_expired")
             self._capture_floor_ns = now_ns
             self._last_capture_ns = None
 
@@ -180,7 +185,7 @@ class GestureSegmenter:
         # At the exact cap, keep the bounded clip pending a natural end.
         # A further active frame would exceed the cap and must not classify.
         if active and len(self._frames) >= self.max_frames:
-            self.interrupt()
+            self.interrupt("gesture_length_limit")
             return None
         self._frames.append(frame)
         if active:
@@ -198,11 +203,13 @@ class GestureSegmenter:
         if self._inactive_run >= self.end_patience:
             # The body was not continuously observable in this interval.
             # We cannot establish a completed sign from lost tracking.
-            self.interrupt()
+            self.interrupt("missing_hands_down_confirmation")
         return None
 
     def _finish(self) -> npt.NDArray[np.float32] | None:
         if self._active_count < self.min_frames:
+            if self.on_discard is not None:
+                self.on_discard("insufficient_active_frames", len(self._frames))
             return None
         last_active = len(self._frames) - self._missing_run
         return np.ascontiguousarray(np.stack(self._frames[:last_active]))

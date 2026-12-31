@@ -53,6 +53,11 @@ Run from the project root:
 python main.py
 ```
 
+The app starts with a 75% confidence threshold and a 15% top-two margin.
+Adjust confidence in **Settings** and click **Apply** to use the new value
+immediately. A confidence-only adjustment keeps the running camera and model
+active. Closing and relaunching the app restores 75%.
+
 How to sign:
 
 1. Keep your upper body in the picture, hands down. The status panel shows

@@ -134,7 +134,7 @@ class Model(torch.nn.Module):
 def classify(outputs, length):
     model = Model(outputs)
     engine = InferenceEngine(model, ["A", "B", "C"])
-    worker = PipelineWorker(RuntimeSettings(), inference_engine=engine)
+    worker = PipelineWorker(RuntimeSettings(confidence_threshold=0.40), inference_engine=engine)
     received = []
     worker.prediction_ready.connect(lambda *args: received.append(args))
     worker._classify_gesture(make_normalized_motion(length), PreprocessingPipeline(), timestamp_ns=1)

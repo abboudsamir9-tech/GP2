@@ -82,7 +82,9 @@ def test_gui_defaults_to_diagnostic_confidence_floor(app) -> None:
     dialog = SettingsDialog(settings)
     worker = PipelineWorker(settings)
 
-    assert settings.confidence_threshold == pytest.approx(0.40)
+    assert settings.confidence_threshold == pytest.approx(0.75)
+    assert dialog.confidence_slider.value() == 75
+    assert worker._confidence_threshold == pytest.approx(0.75)
     assert settings.front_camera_index == 0
     assert settings.stereo_enabled is False
     assert dialog.confidence_slider.minimum() <= 35
@@ -283,8 +285,8 @@ def test_gui_threshold_accepts_and_emits_confident_prediction(app) -> None:
             return InferenceResult(
                 predicted_gloss="HELLO",
                 class_index=0,
-                confidence_score=0.52,
-                probabilities=(0.52, 0.30, 0.18),
+                confidence_score=0.82,
+                probabilities=(0.82, 0.10, 0.08),
                 latency_ms=3.0,
             )
 
@@ -297,8 +299,8 @@ def test_gui_threshold_accepts_and_emits_confident_prediction(app) -> None:
     )
     app.processEvents()
 
-    assert confidence == pytest.approx(0.52)
-    assert received == [("HELLO", 0.52, 3.0)]
+    assert confidence == pytest.approx(0.82)
+    assert received == [("HELLO", 0.82, 3.0)]
 
 
 def test_prediction_signal_reaches_visible_ticker(app, monkeypatch) -> None:
@@ -347,8 +349,8 @@ class _FakeEngine:
         return InferenceResult(
             predicted_gloss="HELLO",
             class_index=0,
-            confidence_score=0.52,
-            probabilities=(0.52, 0.30, 0.18),
+            confidence_score=0.82,
+            probabilities=(0.82, 0.10, 0.08),
             latency_ms=3.0,
         )
 
@@ -489,7 +491,7 @@ def test_long_sign_averages_its_windows_into_one_prediction(app) -> None:
     app.processEvents()
 
     assert engine.calls == 3  # windows start at frames 0, 8 and 16
-    assert received == [("HELLO", pytest.approx(0.52), pytest.approx(9.0))]
+    assert received == [("HELLO", pytest.approx(0.82), pytest.approx(9.0))]
 
 
 def test_sign_capture_state_is_shown_in_the_status_panel(app, monkeypatch) -> None:

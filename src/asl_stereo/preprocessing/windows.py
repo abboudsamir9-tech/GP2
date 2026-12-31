@@ -40,6 +40,13 @@ def active_frame_mask(trajectory: npt.NDArray[np.float32]) -> npt.NDArray[np.boo
     ) & np.isfinite(trajectory[:, POSE_JOINT_SLICE]).all(axis=(1, 2))
 
 
+def _hand_counts(values: np.ndarray) -> dict[str, int]:
+    return {
+        "left": int(_observed_hand_frames(values, LEFT_HAND_JOINT_SLICE).sum()),
+        "right": int(_observed_hand_frames(values, RIGHT_HAND_JOINT_SLICE).sum()),
+    }
+
+
 def trim_active_span(
     trajectory: npt.NDArray[np.float32],
 ) -> npt.NDArray[np.float32]:
@@ -82,6 +89,7 @@ def prepare_feature_windows(
     trajectory: npt.ArrayLike,
     *,
     pipeline: PreprocessingPipeline | None = None,
+    diagnostics: dict | None = None,
 ) -> tuple[npt.NDArray[np.float32], int]:
     """Trim idle edges; interpolate short gaps; keep neutral hands exactly zero."""
     values = np.asarray(trajectory, dtype=np.float32)
@@ -90,12 +98,25 @@ def prepare_feature_windows(
     if values.shape[0] == 0:
         raise ValueError("trajectory must contain at least one frame")
 
+    original = values
     values = trim_active_span(values)
+    if diagnostics is not None:
+        start = int(active_frame_mask(original).argmax()) if len(values) else 0
+        diagnostics.update(
+            input_frames=len(original), input_observed=_hand_counts(original),
+            trimmed_span=[start, start + len(values)], hand_presence="not_reached",
+        )
     if len(values) == 0:
         return np.empty((0, WINDOW_SIZE, FEATURE_COUNT), dtype=np.float32), 0
 
     processor = pipeline or PreprocessingPipeline()
     canonical, neutral = canonicalize_hand_presence(values)
+    if diagnostics is not None:
+        before, after = _hand_counts(values), _hand_counts(canonical)
+        diagnostics["hand_presence"] = {
+            "frames": len(values), "before": before, "after": after,
+            "zeroed": [side for side in before if before[side] and not after[side]],
+        }
     # Interpolate on the full active take first, so a short gap straddling a
     # window edge does not become a false boundary gap in that window.
     interpolated = interpolate_short_nan_gaps(
@@ -139,6 +160,7 @@ def recover_tracked_segment_windows(
     *,
     pipeline: PreprocessingPipeline | None = None,
     minimum_frames: int = 8,
+    diagnostics: dict | None = None,
 ) -> npt.NDArray[np.float32]:
     """Recover a clean active subclip when every full window crosses a long gap.
 
@@ -168,10 +190,13 @@ def recover_tracked_segment_windows(
         if stop - start > best_stop - best_start:
             best_start, best_stop = start, stop
         start = stop + 1
+    if diagnostics is not None:
+        diagnostics["segment_span_in_trimmed_clip"] = [best_start, best_stop]
+        diagnostics["minimum_frames"] = minimum_frames
     if best_stop - best_start < minimum_frames:
         return np.empty((0, WINDOW_SIZE, FEATURE_COUNT), dtype=np.float32)
     segment = interpolated[best_start:best_stop]
-    recovered, _ = prepare_feature_windows(segment, pipeline=processor)
+    recovered, _ = prepare_feature_windows(segment, pipeline=processor, diagnostics=diagnostics)
     return recovered
 
 
@@ -179,6 +204,7 @@ def clip_feature_windows(
     trajectory: npt.ArrayLike,
     *,
     pipeline: PreprocessingPipeline | None = None,
+    diagnostics: dict | None = None,
 ) -> npt.NDArray[np.float32]:
     """Windows for one clip, using the same two steps as dataset preparation.
 
@@ -186,9 +212,17 @@ def clip_feature_windows(
     fall back to its longest cleanly tracked part.  An empty result means the
     clip cannot be used.
     """
-    windows, _ = prepare_feature_windows(trajectory, pipeline=pipeline)
+    windows, rejected = prepare_feature_windows(trajectory, pipeline=pipeline, diagnostics=diagnostics)
+    recovery = None
+    if diagnostics is not None:
+        diagnostics.update(primary_valid=len(windows), primary_rejected=rejected,
+                           recovery_ran=not len(windows), recovered=0)
+        if not len(windows):
+            recovery = diagnostics["recovery"] = {}
     if len(windows) == 0:
-        windows = recover_tracked_segment_windows(trajectory, pipeline=pipeline)
+        windows = recover_tracked_segment_windows(trajectory, pipeline=pipeline, diagnostics=recovery)
+        if diagnostics is not None:
+            diagnostics["recovered"] = len(windows)
     return windows
 
 
